@@ -1,3 +1,22 @@
+/* Feature-test macros for OS CSPRNG and explicit zeroization under strict -std=c11 */
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#elif defined(__APPLE__)
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE 1
+#endif
+#ifndef __STDC_WANT_LIB_EXT1__
+#define __STDC_WANT_LIB_EXT1__ 1
+#endif
+#elif defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__) || \
+      defined(__NetBSD__) || defined(__DragonFly__)
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
+#endif
+
 #include "backend.h"
 #define P521_SAFEGCD_NEED_P
 #include "safegcd_internal.h"
@@ -5,23 +24,26 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include <openssl/crypto.h>
-#include <openssl/err.h>
-#include <openssl/evp.h>
-#include <openssl/rand.h>
+#if defined(P521_CUSTOM_RNG)
+extern p521_status_t p521_custom_rand_bytes(uint8_t *out, size_t len);
+#elif defined(_WIN32)
+#include <windows.h>
+#include <bcrypt.h>
+#elif defined(__linux__)
+#include <errno.h>
+#include <sys/random.h>
+#endif
 
 /* ============================================================================
  * Constant-Time 9-Limb Field Arithmetic mod p = 2^521 - 1 (NIST P-521)
  *
- * All secret point and scalar multiplications execute purely in branchless,
- * constant-time 9-limb C11 arithmetic (Jacobian a = -3 with unconditional
- * offset 33*2^500*G for k*G, complete constant-time Jacobian mixed addition
- * for k*P, and Bernstein-Yang safegcd for constant-time modular inversion). Public
- * verification and MSM entry points (mul_add, verify_schnorr_eq, msm, mul_u32,
- * eval_poly_u32, check_compressed) use variable-time Jacobian/XYZZ and Lehmer
- * Half-GCD / Jacobi arithmetic. OpenSSL libcrypto is used ONLY for CSPRNG
- * (RAND_bytes), SHAKE256 (EVP_shake256), OPENSSL_cleanse, and CRYPTO_memcmp --
- * zero OpenSSL BIGNUM or EC_POINT calls ever touch secrets.
+ * Zero-dependency pure C11 backend. All secret point and scalar multiplications
+ * execute purely in branchless, constant-time 9-limb C11 arithmetic (Jacobian
+ * a = -3 with unconditional offset 33*2^500*G for k*G, complete constant-time
+ * Jacobian mixed addition for k*P, and Bernstein-Yang safegcd for constant-time
+ * modular inversion). Public verification and MSM entry points (mul_add,
+ * verify_schnorr_eq, msm, mul_u32, eval_poly_u32, check_compressed) use
+ * variable-time Jacobian/XYZZ and Lehmer Half-GCD / Jacobi arithmetic.
  * ============================================================================ */
 
 typedef struct {
@@ -62,10 +84,6 @@ struct p521_ctx {
 
 struct p521_point {
     pt521_proj_t pt;
-};
-
-struct p521_shake_ctx {
-    EVP_MD_CTX *md_ctx;
 };
 
 #define FE521_MASK58 ((1ULL << 58) - 1ULL)
@@ -1534,90 +1552,101 @@ void p521_ctx_destroy(p521_ctx_t *ctx) {
 }
 
 /* ============================================================================
- * Randomness, Cleansing, Constant-Time Compare
+ * Randomness, Cleansing, Constant-Time Compare (Zero External Dependencies)
  * ============================================================================ */
 
-p521_status_t p521_backend_rand_bytes(uint8_t *out, size_t len) {
-    if (!out && len > 0) return P521_ERR_INVALID_ARG;
-    if (len == 0) return P521_OK;
-    if (len > (size_t)INT32_MAX) return P521_ERR_INVALID_ARG;
-    ERR_set_mark();
-    int ok = RAND_bytes(out, (int)len);
-    ERR_pop_to_mark();
-    return ok == 1 ? P521_OK : P521_ERR_BACKEND;
-}
+#if (defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 25))) || \
+    defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__DragonFly__)
+#define P521_HAVE_EXPLICIT_BZERO 1
+#endif
+
+#if !defined(_WIN32) && !defined(P521_HAVE_EXPLICIT_BZERO)
+typedef void *(*p521_memset_fn_t)(void *, int, size_t);
+static volatile p521_memset_fn_t p521_volatile_memset = memset;
+#endif
 
 void p521_backend_memzero(void *ptr, size_t len) {
-    if (ptr && len > 0) {
-        OPENSSL_cleanse(ptr, len);
+    if (!ptr || len == 0) return;
+#if defined(_WIN32)
+    SecureZeroMemory(ptr, len);
+#elif defined(__APPLE__) || defined(__STDC_LIB_EXT1__)
+    if (len <= (size_t)RSIZE_MAX) {
+        (void)memset_s(ptr, (rsize_t)len, 0, (rsize_t)len);
+    } else {
+        (void)p521_volatile_memset(ptr, 0, len);
     }
+#elif defined(P521_HAVE_EXPLICIT_BZERO)
+    explicit_bzero(ptr, len);
+#else
+    (void)p521_volatile_memset(ptr, 0, len);
+#endif
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__ __volatile__("" : : "r"(ptr) : "memory");
+#endif
 }
 
 void p521_memzero(void *ptr, size_t len) {
     p521_backend_memzero(ptr, len);
 }
 
-int p521_backend_ct_memcmp(const void *a, const void *b, size_t len) {
-    return CRYPTO_memcmp(a, b, len);
-}
-
-/* ============================================================================
- * SHAKE256
- * ============================================================================ */
-
-p521_shake_ctx_t *p521_backend_shake256_new(void) {
-    p521_shake_ctx_t *s = calloc(1, sizeof(*s));
-    if (!s) return NULL;
-    ERR_set_mark();
-    s->md_ctx = EVP_MD_CTX_new();
-    if (!s->md_ctx || EVP_DigestInit_ex(s->md_ctx, EVP_shake256(), NULL) != 1) {
-        EVP_MD_CTX_free(s->md_ctx);
-        ERR_pop_to_mark();
-        free(s);
-        return NULL;
-    }
-    ERR_pop_to_mark();
-    return s;
-}
-
-p521_shake_ctx_t *p521_backend_shake256_clone(const p521_shake_ctx_t *src) {
-    if (!src || !src->md_ctx) return NULL;
-    p521_shake_ctx_t *s = calloc(1, sizeof(*s));
-    if (!s) return NULL;
-    ERR_set_mark();
-    s->md_ctx = EVP_MD_CTX_new();
-    if (!s->md_ctx || EVP_MD_CTX_copy_ex(s->md_ctx, src->md_ctx) != 1) {
-        EVP_MD_CTX_free(s->md_ctx);
-        ERR_pop_to_mark();
-        free(s);
-        return NULL;
-    }
-    ERR_pop_to_mark();
-    return s;
-}
-
-void p521_backend_shake256_free(p521_shake_ctx_t *s) {
-    if (!s) return;
-    EVP_MD_CTX_free(s->md_ctx);
-    free(s);
-}
-
-p521_status_t p521_backend_shake256_update(p521_shake_ctx_t *s, const uint8_t *data, size_t len) {
-    if (!s) return P521_ERR_INVALID_ARG;
+p521_status_t p521_backend_rand_bytes(uint8_t *out, size_t len) {
+    if (!out && len > 0) return P521_ERR_INVALID_ARG;
     if (len == 0) return P521_OK;
-    if (!data) return P521_ERR_INVALID_ARG;
-    ERR_set_mark();
-    int ok = EVP_DigestUpdate(s->md_ctx, data, len);
-    ERR_pop_to_mark();
-    return ok == 1 ? P521_OK : P521_ERR_BACKEND;
+    if (len > (size_t)INT32_MAX) return P521_ERR_INVALID_ARG;
+#if defined(P521_CUSTOM_RNG)
+    p521_status_t st = p521_custom_rand_bytes(out, len);
+    if (st != P521_OK) {
+        p521_backend_memzero(out, len);
+    }
+    return st;
+#elif defined(_WIN32)
+    size_t done = 0;
+    while (done < len) {
+        size_t rem = len - done;
+        ULONG chunk = rem > (size_t)UINT32_MAX ? (ULONG)UINT32_MAX : (ULONG)rem;
+        NTSTATUS status = BCryptGenRandom(NULL, out + done, chunk,
+                                          BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+        if (status < 0) {
+            p521_backend_memzero(out, len);
+            return P521_ERR_BACKEND;
+        }
+        done += (size_t)chunk;
+    }
+    return P521_OK;
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || \
+      defined(__NetBSD__) || defined(__DragonFly__)
+    arc4random_buf(out, len);
+    return P521_OK;
+#elif defined(__linux__)
+    size_t done = 0;
+    while (done < len) {
+        ssize_t got = getrandom(out + done, len - done, 0U);
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            p521_backend_memzero(out, len);
+            return P521_ERR_BACKEND;
+        }
+        if (got == 0) {
+            p521_backend_memzero(out, len);
+            return P521_ERR_BACKEND;
+        }
+        done += (size_t)got;
+    }
+    return P521_OK;
+#else
+#error "Unsupported platform: define P521_CUSTOM_RNG and provide p521_custom_rand_bytes"
+#endif
 }
 
-p521_status_t p521_backend_shake256_final(p521_shake_ctx_t *s, uint8_t *out, size_t out_len) {
-    if (!s || (!out && out_len > 0)) return P521_ERR_INVALID_ARG;
-    ERR_set_mark();
-    int ok = EVP_DigestFinalXOF(s->md_ctx, out, out_len);
-    ERR_pop_to_mark();
-    return ok == 1 ? P521_OK : P521_ERR_BACKEND;
+int p521_backend_ct_memcmp(const void *a, const void *b, size_t len) {
+    if (len == 0) return 0;
+    const uint8_t *pa = (const uint8_t *)a;
+    const uint8_t *pb = (const uint8_t *)b;
+    uint64_t diff = 0ULL;
+    for (size_t i = 0; i < len; ++i) {
+        diff = ct_barrier_u64(diff | (uint64_t)(pa[i] ^ pb[i]));
+    }
+    return (int)(ct_nonzero_mask_u64(diff) & 1ULL);
 }
 
 /* ============================================================================

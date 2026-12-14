@@ -5,10 +5,10 @@ Guide for coding agents working in `p521-schnorr` — a C11 static library imple
 ## Repository Layout
 
 - `include/p521_schnorr.h` — Single public C11 header: API declarations, wire sizes, status codes, public structs, version macros (`P521_SCHNORR_VERSION`, `P521_SCHNORR_ABI_VERSION`, `P521_FROST_PROFILE_ID`), and `P521_API(...)` ABI symbol remapping.
-- `src/backend.h` — Internal crypto primitive interface. **All protocol modules must depend only on `backend.h` and never touch OpenSSL directly.**
-- `src/backend_openssl.c` — OpenSSL `libcrypto` glue (SHAKE256 XOF, CSPRNG, `OPENSSL_cleanse`) plus custom constant-time 9-limb 58-bit field arithmetic ($p = 2^{521} - 1$), Renes–Costello–Batina (RCB) projective point operations, fixed-schedule scalar multiplication, and Pippenger MSM.
+- `src/backend.h` — Internal crypto primitive interface. **All protocol modules must depend only on `backend.h`.**
+- `src/backend.c` — Zero-dependency pure C11 backend: OS CSPRNG (`arc4random_buf` / `getrandom` / `BCryptGenRandom` / optional `P521_CUSTOM_RNG`), explicit secret zeroization, branchless CT memcmp, constant-time 9-limb 58-bit field arithmetic ($p = 2^{521} - 1$), RCB/Jacobian/XYZZ/Co-Z point operations, signed 5-bit affine comb, Antipa Half-GCD verification, Lehmer Jacobi pubkey validation, and Co-Z Strauss / XYZZ Pippenger MSM.
 - `src/scalar.c` — Constant-time 9-limb scalar arithmetic modulo $n$ (supports a portable 32-bit fallback via `-DP521_FORCE_PORTABLE_SCALAR`).
-- `src/hash.c` — Tagged SHAKE256 and 98-byte wide hash-to-scalar reduction.
+- `src/hash.c` — Pure C11 FIPS 180-4 SHA-512, precomputed 128-byte midstates for all 15 `"P521Schnorr/..."` domain tags, 512-bit SHRINCSnet challenges, counter-mode 1024-bit wide hash-to-scalar reduction, and counter-mode batch-randomizer expansion.
 - `src/schnorr.c` — BIP340-style x-only Schnorr signing, verification, keypairs, and batch verification.
 - `src/tweak.c` — Plain, x-only, and keypair tweaking.
 - `src/musig2.c` — BIP327-adapted MuSig2 key aggregation, one-shot nonces, partial signing/verification, and aggregation.
@@ -20,7 +20,7 @@ Guide for coding agents working in `p521-schnorr` — a C11 static library imple
 - `tests/fuzz_verify.c` & `tests/fuzz_corpus/` — Clang libFuzzer target.
 - `scripts/ref_p521_schnorr.py` — Independent pure-Python reference implementation and KAT checker.
 - `verification/` — Arithmetic, archive, release, and formal checks:
-  - `check_field.py` / `check_points.py` — Symbolic checks against `src/backend_openssl.c`.
+  - `check_field.py` / `check_points.py` — Symbolic checks against `src/backend.c`.
   - `check_archive.py` — Cross-checks `p521_archive_vectors` against Python.
   - `check_release.py` — Builds/installs a release, verifies ABI symbols, link-failure of legacy names, and C/Python FROST interop.
   - `Scalar.lean` — Lean 4 proof of `scalar_reduce_18` in `src/scalar.c`.
@@ -31,7 +31,7 @@ Guide for coding agents working in `p521-schnorr` — a C11 static library imple
 
 ## Build, Test, and Verification
 
-Run commands from the repository root. On macOS with Homebrew OpenSSL, set `OPENSSL_PREFIX="$(brew --prefix openssl@3)"` and pass `PKG_CONFIG_PATH="${OPENSSL_PREFIX}/lib/pkgconfig"` and `-DOPENSSL_ROOT_DIR="${OPENSSL_PREFIX}"` if CMake does not find OpenSSL automatically.
+Run commands from the repository root. The library has zero external runtime dependencies on POSIX (and links only Windows `bcrypt` on Win32).
 
 ```sh
 # Standard build with ASan + UBSan and full CTest (unit tests + Python archive cross-check)
@@ -70,11 +70,11 @@ cmake --build build-fuzz -j
 ## Key Conventions & Gotchas
 
 - **Strict C11 & warnings:** Built with `-std=c11` (no GNU extensions) and `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wstrict-prototypes -Wvla -Wformat=2 -fno-strict-overflow -fstack-protector-strong`. CI compiles with `-Werror`.
-- **Backend boundary:** Keep all OpenSSL calls inside `src/backend_openssl.c`. Protocol code in `src/` should only call functions declared in `src/backend.h`.
+- **Zero dependencies & backend boundary:** Do not introduce external crypto library dependencies (no OpenSSL/libcrypto). Keep OS CSPRNG/zeroize/field/point code inside `src/backend.c`, SHA-512/tagged-hash code inside `src/hash.c`, and protocol code calling only functions declared in `src/backend.h`.
 - **Constant-time & secret hygiene:** Do not introduce secret-dependent branches or memory accesses in scalar/field/signing paths. Zeroize temporary secret buffers (`p521_memzero` / `p521_scalar_clear`). Keep MuSig2 and FROST secret nonces strictly one-shot—consume/zeroize them even on error paths.
 - **No test hooks in production:** Deterministic nonce overrides and allocation fault-injection hooks must stay behind `#ifdef P521_INTERNAL_TESTING` so `libp521_schnorr.a` never exports them.
 - **Version synchronization:** `CMakeLists.txt` enforces that `project(p521_schnorr VERSION ...)` matches `#define P521_SCHNORR_VERSION` in `include/p521_schnorr.h` at configure time.
 - **ABI & protocol versioning:** Public C functions are remapped to `p521_<name>_abi<N>` via `P521_API` in `include/p521_schnorr.h`. Any ABI-breaking layout or signature change requires bumping `P521_SCHNORR_ABI_VERSION` and updating `tests/frost_peer.c` and `verification/check_release.py`. FROST wire/transcript compatibility is versioned independently via `P521_FROST_PROFILE_ID`.
 - **Spec & reference parity:** Changes to wire encodings, hash tags, or protocol formulas must stay in sync across `SPEC.md`, `scripts/ref_p521_schnorr.py`, and C test vectors (verified by `--verify-c-tests` and `p521_archive_crosscheck`).
-- **Symbolic & formal coupling:** `verification/check_field.py` and `verification/check_points.py` inspect formulas in `src/backend_openssl.c`, and `verification/Scalar.lean` corresponds to `scalar_reduce_18` in `src/scalar.c`. Re-run those checks after touching arithmetic code.
+- **Symbolic & formal coupling:** `verification/check_field.py` and `verification/check_points.py` inspect formulas in `src/backend.c`, `verification/check_archive.py` verifies `src/hash.c` SHA-512 constants and precomputed midstates, and `verification/Scalar.lean` corresponds to `scalar_reduce_18` in `src/scalar.c`. Re-run those checks after touching arithmetic or hash code.
 - **Allocation fault-injection tests:** `tests/test_all.c` injects point-allocation failures at specific call counts; reordering `p521_point_new` calls in protocol functions may require updating those test expectations.

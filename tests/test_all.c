@@ -6,7 +6,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include <openssl/err.h>
 #if defined(P521_HAVE_THREADS) && (defined(__unix__) || defined(__APPLE__))
 #include <pthread.h>
 #define P521_RUN_PTHREAD_TEST 1
@@ -81,13 +80,14 @@ static void test_msm_window(p521_ctx_t *ctx, size_t n_terms) {
             /* Zero scalar term */
             CHECK(p521_scalar_from_u64(&scalars[i], 0) == P521_OK);
         } else {
-            /* Deterministic pseudo-random 521-bit scalars via SHAKE256 */
+            /* Deterministic pseudo-random 521-bit scalars via tagged wide SHA-512 */
             uint8_t idx_be[4] = {
                 (uint8_t)(i >> 24), (uint8_t)(i >> 16), (uint8_t)(i >> 8), (uint8_t)i
             };
-            uint8_t wide[P521_WIDE_SCALAR_SIZE];
-            CHECK(p521_tagged_hash("P521/Custom/msm_test", idx_be, 4, wide, sizeof(wide)) == P521_OK);
-            CHECK(p521_scalar_from_wide_bytes(ctx, &scalars[i], wide, sizeof(wide)) == P521_OK);
+            p521_tagged_wide_ctx_t hw;
+            p521_tagged_wide_init(&hw, "P521Schnorr/Custom/msm_test");
+            p521_tagged_wide_update(&hw, idx_be, sizeof(idx_be));
+            CHECK(p521_tagged_wide_final_scalar(ctx, &hw, &scalars[i]) == P521_OK);
         }
         CHECK(p521_scalar_mul(ctx, &prod, &scalars[i], &base_c[pool_idx]) == P521_OK);
         CHECK(p521_scalar_add(ctx, &total_s, &total_s, &prod) == P521_OK);
@@ -110,54 +110,103 @@ static void test_msm_window(p521_ctx_t *ctx, size_t n_terms) {
     }
 }
 
-static void verify_tagged_hash_against_raw_shake(const char *tag) {
+static void test_sha512_fips_vectors(void) {
+    /* FIPS 180-4 / NIST CAVP SHA-512 standard test vectors */
+    uint8_t out[P521_HASH_SIZE], exp[P521_HASH_SIZE];
+
+    /* 1. Empty string "" */
+    hex_to_bytes(exp, sizeof(exp),
+        "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce"
+        "47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e");
+    p521_sha512_hash(NULL, 0, out);
+    CHECK(memcmp(out, exp, sizeof(exp)) == 0);
+
+    /* 2. "abc" */
+    hex_to_bytes(exp, sizeof(exp),
+        "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a"
+        "2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f");
+    p521_sha512_hash((const uint8_t *)"abc", 3, out);
+    CHECK(memcmp(out, exp, sizeof(exp)) == 0);
+
+    /* 3. 112-byte two-block NIST vector (exercises padding overflow across 112-byte boundary) */
+    const uint8_t nist112[] =
+        "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmno"
+        "ijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
+    hex_to_bytes(exp, sizeof(exp),
+        "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018"
+        "501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909");
+    p521_sha512_hash(nist112, 112, out);
+    CHECK(memcmp(out, exp, sizeof(exp)) == 0);
+
+    /* Streaming chunked update of 112-byte vector must match one-shot and wipe ctx on final */
+    p521_sha512_ctx_t s;
+    p521_sha512_init(&s);
+    for (size_t pos = 0; pos < 112; pos += 7) {
+        p521_sha512_update(&s, nist112 + pos, 7);
+    }
+    p521_sha512_final(&s, out);
+    CHECK(memcmp(out, exp, sizeof(exp)) == 0);
+    CHECK(all_zero(&s, sizeof(s)));
+
+    /* Public p521_tagged_hash bounds checks: out_len must be in [1, 64] */
+    uint8_t buf65[65];
+    CHECK(p521_tagged_hash("P521Schnorr/aux", (const uint8_t *)"x", 1, buf65, 0) == P521_ERR_INVALID_ARG);
+    CHECK(p521_tagged_hash("P521Schnorr/aux", (const uint8_t *)"x", 1, buf65, 65) == P521_ERR_INVALID_ARG);
+    CHECK(p521_tagged_hash(NULL, (const uint8_t *)"x", 1, buf65, 64) == P521_ERR_INVALID_ARG);
+    CHECK(p521_tagged_hash("P521Schnorr/aux", (const uint8_t *)"x", 1, NULL, 64) == P521_ERR_INVALID_ARG);
+    CHECK(p521_tagged_hash("P521Schnorr/aux", NULL, 1, buf65, 64) == P521_ERR_INVALID_ARG);
+    /* Truncated output must equal prefix of full 64-byte digest */
+    uint8_t full[64], trunc4[4];
+    CHECK(p521_tagged_hash("P521Schnorr/BIP32/fingerprint", (const uint8_t *)"pk", 2, full, 64) == P521_OK);
+    CHECK(p521_tagged_hash("P521Schnorr/BIP32/fingerprint", (const uint8_t *)"pk", 2, trunc4, 4) == P521_OK);
+    CHECK(memcmp(full, trunc4, 4) == 0);
+}
+
+static void verify_tagged_hash_against_raw_sha512(const char *tag) {
     static const uint8_t sample_msg[] = "domain-tag-consistency-probe";
     uint8_t th[P521_HASH_SIZE];
     uint8_t expected[P521_HASH_SIZE];
     uint8_t actual[P521_HASH_SIZE];
 
-    p521_shake_ctx_t *s1 = p521_backend_shake256_new();
-    CHECK(s1 != NULL);
-    CHECK(p521_backend_shake256_update(s1, (const uint8_t *)tag, strlen(tag)) == P521_OK);
-    CHECK(p521_backend_shake256_final(s1, th, sizeof(th)) == P521_OK);
-    p521_backend_shake256_free(s1);
+    p521_sha512_hash((const uint8_t *)tag, strlen(tag), th);
 
-    p521_shake_ctx_t *s2 = p521_backend_shake256_new();
-    CHECK(s2 != NULL);
-    CHECK(p521_backend_shake256_update(s2, th, sizeof(th)) == P521_OK);
-    CHECK(p521_backend_shake256_update(s2, th, sizeof(th)) == P521_OK);
-    CHECK(p521_backend_shake256_update(s2, sample_msg, sizeof(sample_msg) - 1) == P521_OK);
-    CHECK(p521_backend_shake256_final(s2, expected, sizeof(expected)) == P521_OK);
-    p521_backend_shake256_free(s2);
+    p521_sha512_ctx_t s;
+    p521_sha512_init(&s);
+    p521_sha512_update(&s, th, sizeof(th));
+    p521_sha512_update(&s, th, sizeof(th));
+    p521_sha512_update(&s, sample_msg, sizeof(sample_msg) - 1);
+    p521_sha512_final(&s, expected);
 
     CHECK(p521_tagged_hash(tag, sample_msg, sizeof(sample_msg) - 1, actual, sizeof(actual)) == P521_OK);
     CHECK(memcmp(expected, actual, sizeof(expected)) == 0);
 }
 
 static void test_keys_and_points(p521_ctx_t *ctx) {
-    printf("[1/%d] Testing key, keypair, point, and domain-tag validation...\n", TOTAL_SUITES);
+    printf("[1/%d] Testing SHA-512, key, keypair, point, and domain-tag validation...\n", TOTAL_SUITES);
 
-    /* Verify all 14 precomputed domain tags + dynamic fallback match raw SHAKE256 */
+    test_sha512_fips_vectors();
+
+    /* Verify all 15 precomputed SHA-512 midstates + dynamic fallback match raw SHA-512 */
     static const char *const ALL_TAGS[] = {
-        "P521/BIP340/aux",
-        "P521/BIP340/nonce",
-        "P521/BIP340/challenge",
-        "P521/KeyAgg list",
-        "P521/KeyAgg coefficient",
-        "P521/MuSig/aux",
-        "P521/MuSig/nonce",
-        "P521/MuSig/noncecoef",
-        "P521/FROST/nonce",
-        "P521/FROST/roster",
-        "P521/FROST/rho",
-        "P521/FROST/dkg_pop",
-        "P521/BIP32/master",
-        "P521/BIP32/child",
-        "P521/BIP32/fingerprint",
-        "P521/Custom/dynamic_fallback",
+        "P521Schnorr/aux",
+        "P521Schnorr/nonce",
+        "P521Schnorr/challenge",
+        "P521Schnorr/KeyAgg list",
+        "P521Schnorr/KeyAgg coefficient",
+        "P521Schnorr/MuSig/aux",
+        "P521Schnorr/MuSig/nonce",
+        "P521Schnorr/MuSig/noncecoef",
+        "P521Schnorr/FROST/nonce",
+        "P521Schnorr/FROST/roster",
+        "P521Schnorr/FROST/rho",
+        "P521Schnorr/FROST/dkg_pop",
+        "P521Schnorr/BIP32/master",
+        "P521Schnorr/BIP32/child",
+        "P521Schnorr/BIP32/fingerprint",
+        "P521Schnorr/Custom/dynamic_fallback",
     };
     for (size_t i = 0; i < sizeof(ALL_TAGS) / sizeof(ALL_TAGS[0]); ++i) {
-        verify_tagged_hash_against_raw_shake(ALL_TAGS[i]);
+        verify_tagged_hash_against_raw_sha512(ALL_TAGS[i]);
     }
 
     uint8_t zero[P521_SCALAR_SIZE] = {0};
@@ -233,27 +282,23 @@ static void test_keys_and_points(p521_ctx_t *ctx) {
     CHECK(p521_xonly_pubkey_verify(ctx, bad_x) == P521_ERR_INVALID_POINT);
 
     /* At x = 3 the curve RHS is a quadratic non-residue (independent Python check). */
-    ERR_clear_error();
     uint8_t non_curve_x[P521_XONLY_PUBKEY_SIZE] = {0};
     non_curve_x[P521_XONLY_PUBKEY_SIZE - 1] = 3;
     CHECK(p521_xonly_pubkey_verify(ctx, non_curve_x) == P521_ERR_INVALID_POINT);
-    CHECK(ERR_peek_error() == 0);
 
-    /* Pre-existing caller errors on OpenSSL's queue must be preserved undisturbed */
-    ERR_new();
-    ERR_set_debug("caller_app.c", 42, "caller_fn");
-    ERR_set_error(ERR_LIB_USER, 777, NULL);
-    unsigned long sentinel_err = ERR_peek_error();
-    CHECK(sentinel_err != 0);
-    CHECK(p521_xonly_pubkey_verify(ctx, non_curve_x) == P521_ERR_INVALID_POINT);
-    CHECK(p521_pubkey_verify(ctx, pk) == P521_OK);
-    uint8_t digest[P521_HASH_SIZE];
-    CHECK(p521_tagged_hash("P521/BIP340/aux", pk, sizeof(pk), digest, sizeof(digest)) == P521_OK);
-    CHECK(p521_seckey_generate(ctx, kp_sk) == P521_OK);
-    p521_memzero(kp_sk, sizeof(kp_sk));
-    CHECK(ERR_peek_error() == sentinel_err);
-    CHECK(ERR_peek_last_error() == sentinel_err);
-    ERR_clear_error();
+    /* Constant-time comparison and zeroization checks */
+    {
+        uint8_t a_buf[32], b_buf[32];
+        for (size_t i = 0; i < sizeof(a_buf); ++i) {
+            a_buf[i] = (uint8_t)(i + 1U);
+            b_buf[i] = (uint8_t)(i + 1U);
+        }
+        CHECK(p521_backend_ct_memcmp(a_buf, b_buf, sizeof(a_buf)) == 0);
+        b_buf[31] ^= 0x01U;
+        CHECK(p521_backend_ct_memcmp(a_buf, b_buf, sizeof(a_buf)) != 0);
+        p521_memzero(a_buf, sizeof(a_buf));
+        CHECK(all_zero(a_buf, sizeof(a_buf)));
+    }
 
     /* Direct scalar aliasing, inversion, >144-byte wide reduction, & 521-bit blinding buckets */
     {
@@ -894,10 +939,10 @@ static void test_schnorr(p521_ctx_t *ctx) {
         "0200a830660337cedf2e838340f9eb9ea2432aedae19c20bdd5aec90c87b584e3287"
         "16a73c67f549974a552f44584bc7a2e32d56e31acb94929125afc7a9104db2ebc4");
     hex_to_bytes(expected_sig1, sizeof(expected_sig1),
-        "01c9d7f06d37c5511d62723c7ae18b2be34fc2ff044c1bff3b3e4f8fe205c3464bf4"
-        "bf6ca855888e17c13488ac385aed61bc227a19c861c30c7d5f45af5676b40d920137"
-        "c628fa72ac681d4ff7603d76917e1291fb25391a5040f684c94487bf2e1edfcf8ce7"
-        "936e7d9f279f425f1afee634a74b1df67c262fb14d79fffe03b231927765");
+        "01cdc67f551de1f6b03034783ac2f7959812ac343e71ced38e4e7c83b2aa23da42ce"
+        "f98d052fba27245855a7fc6812238e81338c5c2dc38710ca565d0816a931384400f7"
+        "45cc3b0785573c313ab3289e4490b823a09a61e8f8514f478cdf1fa481ac0b3504d7"
+        "d93e0f0519c8928e6dac1dd85f49ecec5b22b857671438f41bd210c1fe29");
 
     uint8_t pk1[P521_PUBKEY_SIZE];
     CHECK(p521_pubkey_create(ctx, pk1, sk1) == P521_OK);
@@ -997,6 +1042,102 @@ static void test_schnorr(p521_ctx_t *ctx) {
     CHECK(p521_schnorr_verify(ctx, sig1, msg1, msg1_len, pk1 + 1) == P521_ERR_VERIFY_FAILED);
     sig1[P521_SIG_SIZE - 1] ^= 0x01;
     CHECK(p521_schnorr_verify(ctx, sig1, (const uint8_t *)"wrong", 5, pk1 + 1) == P521_ERR_VERIFY_FAILED);
+
+    /* Official SHRINCSnet interoperability vectors (bitcoin-dev p521_schnorr_vectors.json) */
+    {
+        uint8_t zero_aux[P521_AUX_RAND_SIZE] = {0};
+        uint8_t sh_sk[P521_SCALAR_SIZE] = {0};
+        uint8_t sh_pk[P521_XONLY_PUBKEY_SIZE];
+        uint8_t sh_msg[32];
+        uint8_t sh_sig[P521_SIG_SIZE];
+        uint8_t sh_got[P521_SIG_SIZE];
+
+        /* Vector 0: secret key = 1, 32-byte message (bit-exact sign + verify) */
+        sh_sk[P521_SCALAR_SIZE - 1] = 1;
+        hex_to_bytes(sh_pk, sizeof(sh_pk),
+            "00c6858e06b70404e9cd9e3ecb662395b4429c648139053fb521f828af606b4d3dba"
+            "a14b5e77efe75928fe1dc127a2ffa8de3348b3c1856a429bf97e7e31c2e5bd66");
+        hex_to_bytes(sh_msg, sizeof(sh_msg),
+            "8b88b43905a9709b2866ba9d1360f5455357966d7b37bfe25d40d5b6b52f1454");
+        hex_to_bytes(sh_sig, sizeof(sh_sig),
+            "01c69a48c43c52bfddb33b32cb5a87b507de5b33f8c8c6af72f3feb0794464979e63"
+            "241c9e82c8f1fb99e21121ba66d5868a812e8df5cb0001224d0ae118d25442f000ef"
+            "dbdd3d58d2d3b488254bddb7e448c2f2e63ef44e4abc039728315a3332b3ca710d5e"
+            "7486a8f367d04a2eb52605d93abd3a07316c5c66dabd1c9ac70cdee22762");
+        CHECK(p521_schnorr_sign(ctx, sh_got, sh_msg, sizeof(sh_msg), sh_sk, zero_aux) == P521_OK);
+        CHECK(memcmp(sh_got, sh_sig, P521_SIG_SIZE) == 0);
+        CHECK(p521_schnorr_verify(ctx, sh_sig, sh_msg, sizeof(sh_msg), sh_pk) == P521_OK);
+
+        /* Vector 1: secret key = 1, empty message */
+        hex_to_bytes(sh_sig, sizeof(sh_sig),
+            "00acc7b18d8798ff1069d22a3756927795672695db0b83cee6d96c82c6ebc717097a"
+            "6bb531069d3ec158470e986a97c324fe94395d231943d40445ce50b92f4576ab0062"
+            "ac57490374fc357fd8009d36430bd0602f35d53bba69d5f3064233ece250aea755c1"
+            "fb792a5083130679d4cac95827c05982bf802a2f150c9bd64f2b9c87f975");
+        CHECK(p521_schnorr_sign(ctx, sh_got, NULL, 0, sh_sk, zero_aux) == P521_OK);
+        CHECK(memcmp(sh_got, sh_sig, P521_SIG_SIZE) == 0);
+        CHECK(p521_schnorr_verify(ctx, sh_sig, NULL, 0, sh_pk) == P521_OK);
+
+        /* Vector 4: secret key = n - 1 (odd-y negation), 32-byte message */
+        hex_to_bytes(sh_sk, sizeof(sh_sk),
+            "01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa"
+            "51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386408");
+        hex_to_bytes(sh_msg, sizeof(sh_msg),
+            "06bec24cf4d2418e5322cf077f1485b837171baf9b7141ca23e990584b161ad4");
+        hex_to_bytes(sh_sig, sizeof(sh_sig),
+            "0196bfd1c8f2649fc18f9c1e300d33bcd96d67175b37e4f2b4305d27fb89a9cf03aa"
+            "4fa784e9464a475cdd7b47881a876b08c2afa74a093be7d206731276eec066b90048"
+            "321b7971dab9403f6010d903350477d1fb439d5394f386cc8c9c0700ffad8912dddb"
+            "52c11f77e70bf974cc2b23254f7e46ab63b8c1a46433429b01341faeb6f6");
+        CHECK(p521_schnorr_sign(ctx, sh_got, sh_msg, sizeof(sh_msg), sh_sk, zero_aux) == P521_OK);
+        CHECK(memcmp(sh_got, sh_sig, P521_SIG_SIZE) == 0);
+        CHECK(p521_schnorr_verify(ctx, sh_sig, sh_msg, sizeof(sh_msg), sh_pk) == P521_OK);
+
+        /* Invalid SHRINCSnet vectors: negated sk, odd R, s = n, r = p, s*G - e*P = O */
+        hex_to_bytes(sh_pk, sizeof(sh_pk),
+            "00a8e21c331e683fc8fe24ccfcfc64cfa2fe99d164c7ca847788ceb537700ca8a108"
+            "28d95326baaee38424e01474db4ec94ed67e48aea0b34dbe39954883178ed982");
+        hex_to_bytes(sh_msg, sizeof(sh_msg),
+            "400f1a3633b4e5aa26771a2459347980b497150858f2b7ea67e4f44f231ed713");
+        /* Vector 44: signed with negated secret key */
+        hex_to_bytes(sh_sig, sizeof(sh_sig),
+            "0103544f7063d4672000cd67df12887c9307e40939adca49e90c1371fd5af257df0a"
+            "2a0d44344bb58f3dcebdf3cd0add1fe289d35206a98eedc62d0ededacc22ae230172"
+            "9f3532a53b2b863cb3c7b65b351cb1aa3487f28b769f9483be889150a097795f4d32"
+            "51a7d70420a673ebcf90874b5f785d853628bf05a7a273074bd0642c5a9d");
+        CHECK(p521_schnorr_verify(ctx, sh_sig, sh_msg, sizeof(sh_msg), sh_pk) == P521_ERR_VERIFY_FAILED);
+        /* Vector 45: R has odd Y */
+        hex_to_bytes(sh_sig, sizeof(sh_sig),
+            "01baa9d391b6515aa6c4fe6d01828b832d4bef523fe3fe3a2e5697b167312b631da7"
+            "c3111d4936f0fd46bfc2081d054bf3eb99efe08c693916805061372d6b819d9e006e"
+            "c4471ac6a597aed8239cf0e66c0052d19e65eba215db702d9c909a831501410dd63b"
+            "3f899884e99e07303b12ee5c3c437b351ccfe84c6aeb7c81ee075624d80f");
+        CHECK(p521_schnorr_verify(ctx, sh_sig, sh_msg, sizeof(sh_msg), sh_pk) == P521_ERR_VERIFY_FAILED);
+        /* Vector 48: s = n */
+        hex_to_bytes(sh_sig, sizeof(sh_sig),
+            "01baa9d391b6515aa6c4fe6d01828b832d4bef523fe3fe3a2e5697b167312b631da7"
+            "c3111d4936f0fd46bfc2081d054bf3eb99efe08c693916805061372d6b819d9e01ff"
+            "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa5186"
+            "8783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386409");
+        CHECK(p521_schnorr_verify(ctx, sh_sig, sh_msg, sizeof(sh_msg), sh_pk) == P521_ERR_VERIFY_FAILED);
+        /* Vector 50: r = p */
+        hex_to_bytes(sh_sig, sizeof(sh_sig),
+            "01ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff014b"
+            "58dda591eb0abca655dacd33dfc219a9642d0c01b324aa900ae7172c6847b0528c5e"
+            "b90f59135f8824b3fc03ec09e465b516743f6fcf19b85421ab445adb8490");
+        CHECK(p521_schnorr_verify(ctx, sh_sig, sh_msg, sizeof(sh_msg), sh_pk) == P521_ERR_VERIFY_FAILED);
+        /* Vector 63: s*G - e*P == O */
+        hex_to_bytes(sh_pk, sizeof(sh_pk),
+            "00c6858e06b70404e9cd9e3ecb662395b4429c648139053fb521f828af606b4d3dba"
+            "a14b5e77efe75928fe1dc127a2ffa8de3348b3c1856a429bf97e7e31c2e5bd66");
+        hex_to_bytes(sh_sig, sizeof(sh_sig),
+            "01baa9d391b6515aa6c4fe6d01828b832d4bef523fe3fe3a2e5697b167312b631da7"
+            "c3111d4936f0fd46bfc2081d054bf3eb99efe08c693916805061372d6b819d9e0000"
+            "613be35d4bbee95dce8dce0be7bc8b56c76b7c4b61c6b2044e31b8e743f4da9ea353"
+            "e83f368db1e2483fde58c4de1b84d9ea6c505c873d58f954a2f457807512");
+        CHECK(p521_schnorr_verify(ctx, sh_sig, sh_msg, sizeof(sh_msg), sh_pk) == P521_ERR_VERIFY_FAILED);
+    }
 
     /* Empty message + NULL aux_rand (CSPRNG) */
     uint8_t empty_sig[P521_SIG_SIZE];
@@ -1146,8 +1287,8 @@ static void test_musig2(p521_ctx_t *ctx) {
         "00000000000000000000000000000000000000000000000000000000000000000000"
         "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210");
     hex_to_bytes(expected_Q, sizeof(expected_Q),
-        "030096131ffcfe3ffeaa198d2226a0dd5c86ff31bb28c75710b6574138bc4ad7ba33"
-        "837fa4232c225d8f871d11ff4878ba5c5342b9542052ed52c6bfa507a1e137e015");
+        "03019c2df42ed5491f9f63df246853ad88ba279f89602c809b2393c95c4a9ba34d2b"
+        "a6845eb814567f937d42fcbb5fcda6d8e58d8c9856fccb3c46dfc7c4c6bea94666");
 
     CHECK(p521_pubkey_create(ctx, pk1, sk1) == P521_OK);
     CHECK(p521_pubkey_create(ctx, pk2, sk2) == P521_OK);
@@ -1171,13 +1312,13 @@ static void test_musig2(p521_ctx_t *ctx) {
         p521_musig_keyagg_t odd_ka = ka_dup;
         uint8_t small[P521_SCALAR_SIZE] = {0};
         int odd = -1;
-        small[P521_SCALAR_SIZE - 1] = 2;
+        small[P521_SCALAR_SIZE - 1] = 4;
         CHECK(p521_musig_keyagg_tweak(ctx, &odd_ka, NULL, &odd, small, 0) == P521_OK);
         CHECK(odd == 1);
         small[P521_SCALAR_SIZE - 1] = 7;
         CHECK(p521_musig_keyagg_tweak(ctx, &odd_ka, NULL, &odd, small, 1) == P521_OK);
         CHECK(odd == 1);
-        small[P521_SCALAR_SIZE - 1] = 5;
+        small[P521_SCALAR_SIZE - 1] = 3;
         CHECK(memcmp(odd_ka.tacc, small, sizeof(small)) == 0);
         hex_to_bytes(small, sizeof(small),
             "01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa"
@@ -1194,22 +1335,22 @@ static void test_musig2(p521_ctx_t *ctx) {
             "00000000000000000000000000000000000000000000000000000000000000000000"
             "2222222222222222222222222222222222222222222222222222222222222222");
         hex_to_bytes(expected_dup_Q, sizeof(expected_dup_Q),
-            "0301caf0d8dfb3972b027bba7d8d0bad055519b2c66d81fd9e61212164907be4c0de"
-            "169b090f969fbaa172d971d569881de4674d8810e83799c627da0efdf68545b46a");
+            "0300a9818f45cb77de4963390b2d084417f91b7e03ccc4110e14e14bef384e8ccc0c"
+            "d15692bc87400a10ab25164a1022a5a3762a30cfe0f09b8aa220b399d16db77755");
         hex_to_bytes(expected_dup_psigs[0], P521_MUSIG_PARTIAL_SIZE,
-            "00393251b35275eff423f5fd4f956d61fb26c5006344da26ca579335431136664abb"
-            "bea948f3ebb176e5252e1734d7842708a8928857528e6c58e5e1354501909c61");
+            "009c13e3da0ddd57deb0b5aa432e639493c6287232422d13e66b2b5bd8dad0d2bd4a"
+            "ed219f0fea32c3aa32bdfe7e5348004d3783e5d4322b88ce8204325885144ac9");
         hex_to_bytes(expected_dup_psigs[1], P521_MUSIG_PARTIAL_SIZE,
-            "0058d282e156c00c3661df6dbd0c72ab67f4242d5979dbd4115b0406f1d1569aae91"
-            "db5a9768b5f1f7ceb6fbfbdc6b6d1da599df4f77812da7b1a1cc87b5899d1371");
+            "00ed5fba01c95bfb99fb74c28b25d3b9b733d49ba7f747b7d9cb2cfde8de13159879"
+            "c3e0b2213ddfe21a85b0a60787485726f800deaa32cc1516b164522cd8f08c5e");
         hex_to_bytes(expected_dup_psigs[2], P521_MUSIG_PARTIAL_SIZE,
-            "018779352fca5d6d903f2a07e9516ce2171d081f95246a2eb7c113a7f09600c1efd0"
-            "8858f1ffed49a0b83f02058bdc6c6a3153895fa9c55929f64bf5636f989463eb");
+            "01f6ab89db61595212d4a89e7b559169e32f126e1dd0595141108147472e2a7cdb83"
+            "2fef829b476c01b2345a5e755b6470ab8fd175cf173a6032e7592e62c32e8743");
         hex_to_bytes(expected_dup_sig, sizeof(expected_dup_sig),
-            "01ab47a229fee2d6001c62ff6078fca3f3a78c98124c51b963ebaac5a08bedf5c240"
-            "863d3382e40f200ee97f999e951c0605751d27b1846a06d17cf77dfd0bfa633701d5"
-            "63d22978f5473b7cae3fb8edcb74e1602efd5d89ec7792ac2899e67a18f5874d7cd8"
-            "1a70621dfd6d9e6ec6c1312082cb3900a7df5e46c42054143fe1532968fb");
+            "009ff4e4d2857577da29dc9ff12447c0811be1fadf47e0ee4ff2c31287784d00f35d"
+            "fd1e6627c9c9e832e489bdb5fc9fd89e0d7db82a377d3255e69eb245618a12c701d6"
+            "910b9c658e8bf4186a54cce7aab0f646feab562e4868490cce788307af3dc9de47dc"
+            "f311018da3d724705e2f288ea6a46887860dfa4307d9dd789ffc21cefeef");
 
         CHECK(p521_musig_keyagg_tweak(ctx, &ka_dup, xpk_dup, NULL, tw_plain, 0) == P521_OK);
         CHECK(p521_musig_keyagg_tweak(ctx, &ka_dup, xpk_dup, NULL, tw_xonly, 1) == P521_OK);
@@ -1217,8 +1358,8 @@ static void test_musig2(p521_ctx_t *ctx) {
 
         const uint8_t dup_msg[] = "MuSig2 duplicate-key tweaked KAT";
         const size_t dup_msg_len = sizeof(dup_msg) - 1;
-        uint8_t r0[64], r1_seed[64], r2_seed[64];
-        for (size_t i = 0; i < 64; ++i) {
+        uint8_t r0[P521_AUX_RAND_SIZE], r1_seed[P521_AUX_RAND_SIZE], r2_seed[P521_AUX_RAND_SIZE];
+        for (size_t i = 0; i < P521_AUX_RAND_SIZE; ++i) {
             r0[i] = (uint8_t)(0x10U + i);
             r1_seed[i] = (uint8_t)(0x50U + i);
             r2_seed[i] = (uint8_t)(0x90U + i);
@@ -1502,21 +1643,25 @@ static void test_frost_profiles(p521_ctx_t *ctx) {
         memcpy(ps[i].public_share, keys[i].public_share, P521_PUBKEY_SIZE);
     }
 
-    /* All combinations of absent, old, current and unknown announcements. */
-    const uint32_t profiles[] = {0, 1, 2, UINT32_MAX};
-    for (unsigned i = 0; i < 64; ++i) {
-        roster.coordinator_profile = profiles[i >> 4];
-        signers[0].profile = profiles[(i >> 2) & 3U];
-        signers[1].profile = profiles[i & 3U];
-        if (roster.coordinator_profile == 2 && signers[0].profile == 2 && signers[1].profile == 2) {
-            CHECK(p521_frost_check_roster(&roster) == P521_OK);
-            continue;
+    /* All combinations of absent, legacy (1, 2), current (3), and unknown announcements. */
+    const uint32_t profiles[] = {0, 1, 2, 3, UINT32_MAX};
+    for (unsigned c = 0; c < 5; ++c) {
+        for (unsigned s0 = 0; s0 < 5; ++s0) {
+            for (unsigned s1 = 0; s1 < 5; ++s1) {
+                roster.coordinator_profile = profiles[c];
+                signers[0].profile = profiles[s0];
+                signers[1].profile = profiles[s1];
+                if (roster.coordinator_profile == 3 && signers[0].profile == 3 && signers[1].profile == 3) {
+                    CHECK(p521_frost_check_roster(&roster) == P521_OK);
+                    continue;
+                }
+                CHECK(p521_frost_check_roster(&roster) == P521_ERR_PROFILE_MISMATCH);
+                memset(&sn[0], 0xA5, sizeof(sn[0]));
+                memset(&cm[0], 0xA5, sizeof(cm[0]));
+                CHECK(p521_frost_nonce_gen(ctx, sn, cm, keys, &roster, NULL) == P521_ERR_PROFILE_MISMATCH);
+                CHECK(all_zero(sn, sizeof(sn[0])) && all_zero(cm, sizeof(cm[0])));
+            }
         }
-        CHECK(p521_frost_check_roster(&roster) == P521_ERR_PROFILE_MISMATCH);
-        memset(&sn[0], 0xA5, sizeof(sn[0]));
-        memset(&cm[0], 0xA5, sizeof(cm[0]));
-        CHECK(p521_frost_nonce_gen(ctx, sn, cm, keys, &roster, NULL) == P521_ERR_PROFILE_MISMATCH);
-        CHECK(all_zero(sn, sizeof(sn[0])) && all_zero(cm, sizeof(cm[0])));
     }
     roster.coordinator_profile = signers[0].profile = signers[1].profile = P521_FROST_PROFILE_ID;
     CHECK(p521_frost_nonce_gen(ctx, sn, cm, keys, NULL, NULL) == P521_ERR_INVALID_ARG);
@@ -1543,7 +1688,7 @@ static void test_frost_profiles(p521_ctx_t *ctx) {
         }
         if (attempt == 3) break; /* Keep the last pair for the successful round. */
         if (attempt == 0) {
-            cm[1].profile = 1;
+            cm[1].profile = 2;
             CHECK(p521_frost_sign_share(ctx, z, sn, keys, cm, 2, NULL, 0) == P521_ERR_PROFILE_MISMATCH);
         } else if (attempt == 1) {
             cm[1].id = 3;
@@ -1556,10 +1701,10 @@ static void test_frost_profiles(p521_ctx_t *ctx) {
         CHECK(all_zero(sn, sizeof(sn[0])) && all_zero(z, sizeof(z[0])));
         p521_memzero(&sn[1], sizeof(sn[1]));
     }
-    CHECK(cm[0].profile == 2 && cm[1].profile == 2);
+    CHECK(cm[0].profile == 3 && cm[1].profile == 3);
     CHECK(p521_frost_sign_share(ctx, z, sn, keys, cm, 2, NULL, 0) == P521_OK);
     CHECK(p521_frost_sign_share_and_verify(ctx, &z[1], &sn[1], &keys[1], cm, 2, NULL, 0) == P521_OK);
-    CHECK(z[0].profile == 2 && z[1].profile == 2);
+    CHECK(z[0].profile == 3 && z[1].profile == 3);
     const uint8_t *group = keys[0].group_pubkey;
     uint8_t sig[P521_SIG_SIZE];
     CHECK(p521_frost_aggregate(ctx, sig, group, cm, 2, z, 2, ps, NULL, 0) == P521_OK);
@@ -1607,8 +1752,8 @@ static void test_frost(p521_ctx_t *ctx) {
             memcpy(ps[i].public_share, ks[i].public_share, P521_PUBKEY_SIZE);
         }
 
-        uint8_t fn1_seed[64], fn3_seed[64];
-        for (size_t i = 0; i < 64; ++i) {
+        uint8_t fn1_seed[P521_AUX_RAND_SIZE], fn3_seed[P521_AUX_RAND_SIZE];
+        for (size_t i = 0; i < P521_AUX_RAND_SIZE; ++i) {
             fn1_seed[i] = (uint8_t)(0xA0U + i);
             fn3_seed[i] = (uint8_t)(0xC0U + i);
         }
@@ -1626,8 +1771,8 @@ static void test_frost(p521_ctx_t *ctx) {
 
         uint8_t expected_roster[P521_HASH_SIZE];
         hex_to_bytes(expected_roster, sizeof(expected_roster),
-            "f0245744d693096bf70bab459fcca0fc8598130904010a786fbd8d598d431308"
-            "e061146fff023b331a690e6919b96fb17b015ef6a04facbfa10bcad88ca4d037");
+            "303507b0db2bd479873919dcde8d07024cde2ebda116dbb6b5bc5efc06843b76"
+            "7241bc2deaaaaeffa314eddec0d556de3f73d95f6ea16edd5f1e5bc7c4120c4e");
         CHECK(memcmp(sn[0].roster_hash, expected_roster, sizeof(expected_roster)) == 0);
         CHECK(memcmp(sn[1].roster_hash, expected_roster, sizeof(expected_roster)) == 0);
         const uint8_t fmsg[] = "FROST 2-of-3 odd-Y KAT vector";
@@ -1640,16 +1785,16 @@ static void test_frost(p521_ctx_t *ctx) {
 
         uint8_t exp_z1[P521_SCALAR_SIZE], exp_z3[P521_SCALAR_SIZE], exp_fsig[P521_SIG_SIZE];
         hex_to_bytes(exp_z1, sizeof(exp_z1),
-            "00482b829df85bb733490309f8afd0eef07a864c1afc4649c13a82e8101834fedb68"
-            "7e3639167841c7a42bee645b0542a1301a9ee118eff385bdf97fcee496a4b0fc");
+            "0159de533af2fdfc79e6bf2524eb20238bd3ad7aade786403a4c3769bf64b18cdb63"
+            "b5ca0c5593068775a801c65c2e038e3b6899612284f3633f26c7a60dc15a0d57");
         hex_to_bytes(exp_z3, sizeof(exp_z3),
-            "00015077c4a89a1e3a80e100c88c75ca5cc1934382f64c24ab8e6c8e9280095feecc"
-            "e5279fd3dbc8354a51151d06cd018cae7f6a0f98916e9caacd7d4358bb880b66");
+            "0091ab8d6a43a68d53f6acd867a0c4966fd89f0f134600989586b4d5d288c14ccc75"
+            "b48d75060a19eea4ef5bf226d3e6d42a2d90953a3c70e00d6c7fd038d519f07f");
         hex_to_bytes(exp_fsig, sizeof(exp_fsig),
-            "015e78a02bdccb43f4d84893ee81ef47f0ba0f3bf35c26cc27ee02a95bbf63af1439"
-            "17a5d014c5738003b3df6a4a9c2e001d4c63adff580d80ef38316fb198d3de0c0049"
-            "7bfa62a0f5d56dc9e40ac13c46b94d3c198f9df2926e6cc8ef76a2983e5eca35635d"
-            "d8ea5409fcee7d038161d2442dde9a08f0b181622268c6fd123d522cbc62");
+            "0090d8eb0acc37b58a37a28c3bcc7ed14ebb03fd482b0e76b3cd53afe80121f52bbe"
+            "5c118e27dc1c7a62d280142c03961de57cb14aad5e4b7cbbe78d3f495dd1700c01eb"
+            "89e0a536a489cddd6bfd8c8be4b9fbac4c89c12d86d8cfd2ec3f91ed72d9a7d96a57"
+            "815b9d20761a975db88301ea62659629f65cc164434c934776469673fdd6");
 
         CHECK(memcmp(zs[0].share, exp_z1, P521_SCALAR_SIZE) == 0);
         CHECK(memcmp(zs[1].share, exp_z3, P521_SCALAR_SIZE) == 0);
@@ -1731,17 +1876,17 @@ static void test_frost(p521_ctx_t *ctx) {
             memcpy(ps[i].public_share, ks[i].public_share, P521_PUBKEY_SIZE);
         }
 
-        uint8_t s_three[64], s_four[64];
-        memset(s_three, 3, sizeof(s_three));
-        memset(s_four, 4, sizeof(s_four));
+        uint8_t s_one[P521_AUX_RAND_SIZE], s_two[P521_AUX_RAND_SIZE];
+        memset(s_one, 1, sizeof(s_one));
+        memset(s_two, 2, sizeof(s_two));
         p521_frost_secnonce_t sn[2];
         p521_frost_commitment_t cm[2];
         const p521_frost_signer_t signers[2] = {
             {ks[0].id, P521_FROST_PROFILE_ID}, {ks[1].id, P521_FROST_PROFILE_ID}
         };
         const p521_frost_roster_t roster = { P521_FROST_PROFILE_ID, signers, 2 };
-        CHECK(p521_frost_nonce_gen_internal_det(ctx, &sn[0], &cm[0], &ks[0], &roster, s_three) == P521_OK);
-        CHECK(p521_frost_nonce_gen_internal_det(ctx, &sn[1], &cm[1], &ks[1], &roster, s_four) == P521_OK);
+        CHECK(p521_frost_nonce_gen_internal_det(ctx, &sn[0], &cm[0], &ks[0], &roster, s_one) == P521_OK);
+        CHECK(p521_frost_nonce_gen_internal_det(ctx, &sn[1], &cm[1], &ks[1], &roster, s_two) == P521_OK);
 
         const uint8_t fmsg[] = "FROST even-Y odd-R KAT";
         const size_t fmsg_len = sizeof(fmsg) - 1;
@@ -1751,16 +1896,16 @@ static void test_frost(p521_ctx_t *ctx) {
 
         uint8_t exp_z1[P521_SCALAR_SIZE], exp_z2[P521_SCALAR_SIZE], exp_fsig[P521_SIG_SIZE];
         hex_to_bytes(exp_z1, sizeof(exp_z1),
-            "00284f56c879bebf3d73f3a77621a3ceec034990fb8fbf6b764cb5c867ef3b74d971"
-            "6f7c161372e1e408c3e33748244c08a5aadf5350e22060035dcf0c9c956b903e");
+            "014a986144c8a2854ff88ff8e7f3372d1433518069cc701cb61282fd1546027b51eb"
+            "7f57da9ae130b22b61b6cad7e73d1a1fa82d5132877793984c320ec601f5cd75");
         hex_to_bytes(exp_z2, sizeof(exp_z2),
-            "019a54af116a52340cd2afd85a31e437f51e40d20a914d7499f3c0f42db386d1fc4e"
-            "5dba0c8e66ea05cb8b33d5b9551320f05e410552a22babae7910641245ecc4f0");
+            "01468a659169ca665e481cf866318e1534adcf1db3a0c83c2aa3548aff9d2dc1b384"
+            "df60b8d82b885e0eb6682e2b9834860bf3c7d7f55a5a0c52e5ea2a34c8bf965c");
         hex_to_bytes(exp_fsig, sizeof(exp_fsig),
-            "00c2f197732aac8bb8f31616249c6b6408648b8c0ff4d45f0eae572dc797a9ae3578"
-            "d6f05da44bae5bf2ab3ae07cbab8dca1edbbb68eba1fbaa846c8734433bd8aaa01c2"
-            "a405d9e410f34a46a37fd0538806e1218a6306210ce0104076bc95a2c246d5bfcd36"
-            "22a1d9cbe9d44f170d01795f2996092058a3844c0bb1d6df70aedb58552e");
+            "00f14d76c821245dc510400823507a80d7f65b2acb2b380f0aabd8cc7ef436e5448e"
+            "517d432ca63b9ca27d4f04c5475fc1a67bae356fdb1abc170a7225fd24e0d0aa0091"
+            "22c6d6326cebae40acf14e24c54248e1209e1d6d3858e0b5d78814e3303d05760d32"
+            "0bef4d8979ce9852f7ba8867fa5b603f5f6f5835583c76ac81dc397cffc8");
 
         CHECK(memcmp(zs[0].share, exp_z1, P521_SCALAR_SIZE) == 0);
         CHECK(memcmp(zs[1].share, exp_z2, P521_SCALAR_SIZE) == 0);
@@ -1801,8 +1946,8 @@ static void test_frost(p521_ctx_t *ctx) {
 
             p521_frost_secnonce_t rsn[2];
             p521_frost_commitment_t rcm[2];
-            CHECK(p521_frost_nonce_gen_internal_det(ctx, &rsn[0], &rcm[0], &rogue_ks[0], &roster, s_three) == P521_OK);
-            CHECK(p521_frost_nonce_gen_internal_det(ctx, &rsn[1], &rcm[1], &rogue_ks[1], &roster, s_four) == P521_OK);
+            CHECK(p521_frost_nonce_gen_internal_det(ctx, &rsn[0], &rcm[0], &rogue_ks[0], &roster, s_one) == P521_OK);
+            CHECK(p521_frost_nonce_gen_internal_det(ctx, &rsn[1], &rcm[1], &rogue_ks[1], &roster, s_two) == P521_OK);
             p521_frost_sig_share_t rzs[2];
             CHECK(p521_frost_sign_share(ctx, &rzs[0], &rsn[0], &rogue_ks[0], rcm, 2, fmsg, fmsg_len) == P521_OK);
             CHECK(p521_frost_sign_share(ctx, &rzs[1], &rsn[1], &rogue_ks[1], rcm, 2, fmsg, fmsg_len) == P521_OK);
@@ -1989,17 +2134,17 @@ static void test_bip32(p521_ctx_t *ctx) {
     uint8_t expected_child_cc[P521_BIP32_CHAINCODE_SIZE];
 
     hex_to_bytes(expected_master_sk, sizeof(expected_master_sk),
-        "01c473ca140b5852724a4ae12125e29d8cd5b4252c30fcc7c140614ee6bf36384a95"
-        "6fa357a5440412a4a3338de149420c21dd6dbe78d77c79f305b14fc416c1b992");
+        "006e9655b50e7e1c902e29730913d729e7593ba67f8b14857d03c58ab6cf7682ee12"
+        "f277adc3cfe9a39d2080f8a875707b5b5e30c03c86e06b5da779e39a598a824b");
     hex_to_bytes(expected_master_cc, sizeof(expected_master_cc),
-        "a3a22f3b098e6e919d8eb7fd62b514d3dd408716133b68dde17445d595044f4da805"
-        "ff25d0aeebf1e8917abbb53177db0f7ebca2072a9ddc0ef1e5b8bb21a3ef");
+        "d3dd77694354b78bddcde2182d6c1395174ae1e02eb906b7bc095a5cf15c66967759"
+        "01c9ee247330666b3b1770972537f50e88db55f5c011c6b496fcacc0b835");
     hex_to_bytes(expected_child_sk, sizeof(expected_child_sk),
-        "000c0740638844e979e190e682849955239e6088d09e806f33aabcd6a64379487367"
-        "b323fc5e56edf52c3e1ec43f748924a3e7ebea292baf20c1b9d434e656977c95");
+        "0164b7079e4fbe46ae376d5a3ade60a7738444842b2b03222dea11651bc125c21bf2"
+        "a0c7d2f48c978497d2ed7053637922ab7118e5f4320e6c441e1471e95884986a");
     hex_to_bytes(expected_child_cc, sizeof(expected_child_cc),
-        "4d7cc2abe588f70bc0689096a28ca75bd7722ed7a61ed44da448bd88080b1fadc4c3"
-        "065b5a5d08a54c82b02ba9ed9cb816ce4d5148925ad92ab0b4732f118b19");
+        "21461257d73792e99960439945e9f186244ee67aea235d011964fa9e0406a4fecd30"
+        "16e6f054646c41fc51f0551c16dab94246882bef551c19374d4a830950ef");
 
     p521_bip32_xprv_t master, child;
     CHECK(p521_bip32_master_from_seed(ctx, &master, seed, 15) == P521_ERR_INVALID_ARG);
@@ -2013,7 +2158,7 @@ static void test_bip32(p521_ctx_t *ctx) {
     CHECK(memcmp(master.chain_code, expected_master_cc, P521_BIP32_CHAINCODE_SIZE) == 0);
 
     uint8_t expected_child_fp[4];
-    hex_to_bytes(expected_child_fp, sizeof(expected_child_fp), "262b5f59");
+    hex_to_bytes(expected_child_fp, sizeof(expected_child_fp), "1ca04234");
 
     CHECK(p521_bip32_derive_path(ctx, &child, &master, "m/44'/0'/0'/0/0") == P521_OK);
     CHECK(child.depth == 5);

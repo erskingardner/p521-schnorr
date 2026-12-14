@@ -170,9 +170,8 @@ static p521_status_t schnorr_sign_core(p521_ctx_t *ctx,
     if (st != P521_OK) return st;
 
     uint8_t aux_buf[P521_AUX_RAND_SIZE];
-    uint8_t aux_hash[P521_SCALAR_SIZE];
     uint8_t d_bytes[P521_SCALAR_SIZE];
-    uint8_t t[P521_SCALAR_SIZE];
+    uint8_t t[P521_HASH_SIZE];
     const uint8_t *pk = cached_pk ? cached_pk : derived_pk;
     const uint8_t *pk_x = pk + 1;
     uint8_t candidate[P521_SIG_SIZE];
@@ -183,7 +182,6 @@ static p521_status_t schnorr_sign_core(p521_ctx_t *ctx,
     memset(&e, 0, sizeof(e));
     memset(&s, 0, sizeof(s));
     p521_point_t *R = p521_point_new(ctx);
-    p521_tagged_ctx_t *h = NULL;
 
     if (!R) {
         st = P521_ERR_ALLOC;
@@ -206,26 +204,30 @@ static p521_status_t schnorr_sign_core(p521_ctx_t *ctx,
         if (st != P521_OK) goto cleanup;
         aux_ptr = aux_buf;
     }
-    st = p521_tagged_hash("P521/BIP340/aux", aux_ptr, P521_AUX_RAND_SIZE,
-                          aux_hash, sizeof(aux_hash));
-    if (st != P521_OK) goto cleanup;
 
     st = p521_scalar_to_bytes(ctx, d_bytes, &d);
     if (st != P521_OK) goto cleanup;
-    for (size_t i = 0; i < P521_SCALAR_SIZE; ++i) {
-        t[i] = d_bytes[i] ^ aux_hash[i];
-    }
 
-    h = p521_tagged_new("P521/BIP340/nonce");
-    if (!h) { st = P521_ERR_ALLOC; goto cleanup; }
-    if ((st = p521_tagged_update(h, t, sizeof(t))) != P521_OK ||
-        (st = p521_tagged_update(h, pk_x, P521_XONLY_PUBKEY_SIZE)) != P521_OK ||
-        (st = p521_tagged_update(h, msg, msg_len)) != P521_OK ||
-        (st = p521_tagged_final_scalar(ctx, h, &k)) != P521_OK) {
-        goto cleanup;
+    /* SHRINCSnet-compatible hedged nonce derivation:
+     *   t = H_"P521Schnorr/aux"(bytes(d)[66] || aux[32])
+     *   k = int_be(H_"P521Schnorr/nonce"(0x00 || t || pk || msg) ||
+     *              H_"P521Schnorr/nonce"(0x01 || t || pk || msg)) mod n
+     */
+    {
+        p521_tagged_ctx_t ha;
+        p521_tagged_init(&ha, "P521Schnorr/aux");
+        p521_tagged_update(&ha, d_bytes, sizeof(d_bytes));
+        p521_tagged_update(&ha, aux_ptr, P521_AUX_RAND_SIZE);
+        p521_tagged_final(&ha, t);
+
+        p521_tagged_wide_ctx_t hn;
+        p521_tagged_wide_init(&hn, "P521Schnorr/nonce");
+        p521_tagged_wide_update(&hn, t, sizeof(t));
+        p521_tagged_wide_update(&hn, pk_x, P521_XONLY_PUBKEY_SIZE);
+        p521_tagged_wide_update(&hn, msg, msg_len);
+        st = p521_tagged_wide_final_scalar(ctx, &hn, &k);
+        if (st != P521_OK) goto cleanup;
     }
-    p521_tagged_free(h);
-    h = NULL;
 
     if (p521_scalar_is_zero(&k)) {
         st = P521_ERR_BACKEND;
@@ -242,16 +244,15 @@ static p521_status_t schnorr_sign_core(p521_ctx_t *ctx,
         if (st != P521_OK) goto cleanup;
     }
 
-    h = p521_tagged_new("P521/BIP340/challenge");
-    if (!h) { st = P521_ERR_ALLOC; goto cleanup; }
-    if ((st = p521_tagged_update(h, candidate, P521_XONLY_PUBKEY_SIZE)) != P521_OK ||
-        (st = p521_tagged_update(h, pk_x, P521_XONLY_PUBKEY_SIZE)) != P521_OK ||
-        (st = p521_tagged_update(h, msg, msg_len)) != P521_OK ||
-        (st = p521_tagged_final_scalar(ctx, h, &e)) != P521_OK) {
-        goto cleanup;
+    {
+        p521_tagged_ctx_t hc;
+        p521_tagged_init(&hc, "P521Schnorr/challenge");
+        p521_tagged_update(&hc, candidate, P521_XONLY_PUBKEY_SIZE);
+        p521_tagged_update(&hc, pk_x, P521_XONLY_PUBKEY_SIZE);
+        p521_tagged_update(&hc, msg, msg_len);
+        st = p521_tagged_final_challenge(ctx, &hc, &e);
+        if (st != P521_OK) goto cleanup;
     }
-    p521_tagged_free(h);
-    h = NULL;
 
     st = p521_scalar_mul(ctx, &s, &e, &d);
     if (st != P521_OK) goto cleanup;
@@ -280,14 +281,12 @@ cleanup:
     if (st != P521_OK) {
         p521_backend_memzero(sig, P521_SIG_SIZE);
     }
-    p521_tagged_free(h);
     p521_scalar_clear(&d);
     p521_scalar_clear(&k);
     p521_scalar_clear(&e);
     p521_scalar_clear(&s);
     p521_point_free(R);
     p521_backend_memzero(aux_buf, sizeof(aux_buf));
-    p521_backend_memzero(aux_hash, sizeof(aux_hash));
     p521_backend_memzero(d_bytes, sizeof(d_bytes));
     p521_backend_memzero(t, sizeof(t));
     return st;
@@ -348,7 +347,6 @@ p521_status_t p521_schnorr_verify(p521_ctx_t *ctx,
     p521_scalar_t s, e;
     memset(&s, 0, sizeof(s));
     memset(&e, 0, sizeof(e));
-    p521_tagged_ctx_t *h = NULL;
 
     if (!P || !R) {
         st = P521_ERR_ALLOC;
@@ -362,17 +360,17 @@ p521_status_t p521_schnorr_verify(p521_ctx_t *ctx,
         goto cleanup;
     }
 
-    h = p521_tagged_new("P521/BIP340/challenge");
-    if (!h) { st = P521_ERR_ALLOC; goto cleanup; }
-    if (p521_tagged_update(h, r_bytes, P521_XONLY_PUBKEY_SIZE) != P521_OK ||
-        p521_tagged_update(h, xonly_pk, P521_XONLY_PUBKEY_SIZE) != P521_OK ||
-        p521_tagged_update(h, msg, msg_len) != P521_OK ||
-        p521_tagged_final_scalar(ctx, h, &e) != P521_OK) {
-        st = P521_ERR_BACKEND;
-        goto cleanup;
+    {
+        p521_tagged_ctx_t hc;
+        p521_tagged_init(&hc, "P521Schnorr/challenge");
+        p521_tagged_update(&hc, r_bytes, P521_XONLY_PUBKEY_SIZE);
+        p521_tagged_update(&hc, xonly_pk, P521_XONLY_PUBKEY_SIZE);
+        p521_tagged_update(&hc, msg, msg_len);
+        if (p521_tagged_final_challenge(ctx, &hc, &e) != P521_OK) {
+            st = P521_ERR_BACKEND;
+            goto cleanup;
+        }
     }
-    p521_tagged_free(h);
-    h = NULL;
 
     /* Check s*G - e*P == R (even y) via Antipa Half-GCD (261 doublings, 0 final inv) */
     if (p521_point_verify_schnorr_eq(ctx, &s, &e, P, R)) {
@@ -382,7 +380,6 @@ p521_status_t p521_schnorr_verify(p521_ctx_t *ctx,
     }
 
 cleanup:
-    p521_tagged_free(h);
     p521_point_free(P);
     p521_point_free(R);
     p521_scalar_clear(&s);
@@ -422,7 +419,6 @@ p521_status_t p521_schnorr_batch_verify(p521_ctx_t *ctx,
     p521_point_t **msm_points  = calloc(n_terms, sizeof(*msm_points));
     uint8_t *weight_stream     = calloc(count - 1U, 32U);
     p521_point_t *check        = p521_point_new(ctx);
-    p521_shake_ctx_t *rng_xof  = NULL;
 
     p521_scalar_t lhs_s, neg_lhs_s, a_i, s_i, e_i, tmp_s;
     memset(&lhs_s, 0, sizeof(lhs_s));
@@ -444,23 +440,12 @@ p521_status_t p521_schnorr_batch_verify(p521_ctx_t *ctx,
         }
     }
 
-    /* Draw one 32-byte CSPRNG seed and expand all (count - 1) 256-bit weights via SHAKE256 */
+    /* Draw one 32-byte CSPRNG seed and expand all (count - 1) 256-bit weights via counter-mode SHA-512 */
     uint8_t seed[32];
     st = p521_backend_rand_bytes(seed, sizeof(seed));
     if (st != P521_OK) goto cleanup;
-    rng_xof = p521_backend_shake256_new();
-    if (!rng_xof) {
-        p521_backend_memzero(seed, sizeof(seed));
-        st = P521_ERR_ALLOC;
-        goto cleanup;
-    }
-    st = p521_backend_shake256_update(rng_xof, seed, sizeof(seed));
+    st = p521_sha512_expand(seed, sizeof(seed), weight_stream, (count - 1U) * 32U);
     p521_backend_memzero(seed, sizeof(seed));
-    if (st == P521_OK) {
-        st = p521_backend_shake256_final(rng_xof, weight_stream, (count - 1U) * 32U);
-    }
-    p521_backend_shake256_free(rng_xof);
-    rng_xof = NULL;
     if (st != P521_OK) goto cleanup;
 
     p521_scalar_from_u64(&lhs_s, 0);
@@ -478,14 +463,15 @@ p521_status_t p521_schnorr_batch_verify(p521_ctx_t *ctx,
             goto cleanup;
         }
 
-        p521_tagged_ctx_t *h = p521_tagged_new("P521/BIP340/challenge");
-        if (!h) { st = P521_ERR_ALLOC; goto cleanup; }
-        p521_status_t hst = p521_tagged_update(h, r_bytes, P521_XONLY_PUBKEY_SIZE);
-        if (hst == P521_OK) hst = p521_tagged_update(h, xonly_pks[i], P521_XONLY_PUBKEY_SIZE);
-        if (hst == P521_OK) hst = p521_tagged_update(h, msgs[i], msg_lens[i]);
-        if (hst == P521_OK) hst = p521_tagged_final_scalar(ctx, h, &e_i);
-        p521_tagged_free(h);
-        if (hst != P521_OK) { st = hst; goto cleanup; }
+        {
+            p521_tagged_ctx_t hc;
+            p521_tagged_init(&hc, "P521Schnorr/challenge");
+            p521_tagged_update(&hc, r_bytes, P521_XONLY_PUBKEY_SIZE);
+            p521_tagged_update(&hc, xonly_pks[i], P521_XONLY_PUBKEY_SIZE);
+            p521_tagged_update(&hc, msgs[i], msg_lens[i]);
+            p521_status_t hst = p521_tagged_final_challenge(ctx, &hc, &e_i);
+            if (hst != P521_OK) { st = hst; goto cleanup; }
+        }
 
         if (i == 0) {
             p521_scalar_from_u64(&a_i, 1);
@@ -515,7 +501,6 @@ p521_status_t p521_schnorr_batch_verify(p521_ctx_t *ctx,
     st = p521_point_is_infinity(ctx, check) ? P521_OK : P521_ERR_VERIFY_FAILED;
 
 cleanup:
-    p521_backend_shake256_free(rng_xof);
     if (weight_stream) {
         p521_backend_memzero(weight_stream, (count - 1U) * 32U);
         free(weight_stream);

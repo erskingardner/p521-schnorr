@@ -7,10 +7,10 @@
  * Thin, swappable internal crypto backend interface.
  *
  * All protocol modules (schnorr.c, tweak.c, musig2.c, frost.c, bip32.c)
- * depend ONLY on these primitives and never touch OpenSSL/libcrypto directly.
+ * depend ONLY on these zero-dependency internal primitives.
  */
 
-#define P521_WIDE_SCALAR_SIZE 98 /* 784 bits -> reduced mod n with bias < 2^-263 */
+#define P521_WIDE_SCALAR_SIZE 128 /* 1024 bits -> reduced mod n with bias < 2^-503 */
 
 typedef struct p521_scalar {
     uint64_t d[9];
@@ -26,14 +26,26 @@ p521_status_t p521_backend_rand_bytes(uint8_t *out, size_t len);
 void          p521_backend_memzero(void *ptr, size_t len);
 int           p521_backend_ct_memcmp(const void *a, const void *b, size_t len);
 
-/* --- SHAKE256 Streaming XOF --- */
-typedef struct p521_shake_ctx p521_shake_ctx_t;
+/* --- Pure C11 SHA-512 (src/hash.c) --- */
+typedef struct {
+    uint64_t state[8];
+    uint64_t total_lo; /* total bytes absorbed mod 2^64 */
+    uint64_t total_hi; /* carry into upper 64 bits of byte count */
+    uint8_t  buf[128];
+    size_t   buf_len;
+} p521_sha512_ctx_t;
 
-p521_shake_ctx_t *p521_backend_shake256_new(void);
-p521_shake_ctx_t *p521_backend_shake256_clone(const p521_shake_ctx_t *src);
-void              p521_backend_shake256_free(p521_shake_ctx_t *s);
-p521_status_t     p521_backend_shake256_update(p521_shake_ctx_t *s, const uint8_t *data, size_t len);
-p521_status_t     p521_backend_shake256_final(p521_shake_ctx_t *s, uint8_t *out, size_t out_len);
+void          p521_sha512_init(p521_sha512_ctx_t *s);
+void          p521_sha512_update(p521_sha512_ctx_t *s, const uint8_t *data, size_t len);
+void          p521_sha512_final(p521_sha512_ctx_t *s, uint8_t out[P521_HASH_SIZE]);
+void          p521_sha512_hash(const uint8_t *data, size_t len, uint8_t out[P521_HASH_SIZE]);
+
+/**
+ * Counter-mode SHA-512 stream expansion for internal batch-verification randomizers:
+ *   block[ctr] = SHA-512(seed[seed_len] || be32(ctr)) for ctr = 0, 1, ...
+ */
+p521_status_t p521_sha512_expand(const uint8_t *seed, size_t seed_len,
+                                 uint8_t *out, size_t out_len);
 
 /* --- Scalar Operations (mod n, constant-time stack-allocated in src/scalar.c) --- */
 void           p521_scalar_clear(p521_scalar_t *s);
@@ -186,17 +198,44 @@ p521_status_t  p521_point_msm(p521_ctx_t *ctx, p521_point_t *r,
                               const p521_scalar_t *scalars,
                               p521_point_t *const *points);
 
-/* --- Internal Tagged Hash Helpers (src/hash.c) --- */
-typedef struct p521_tagged_ctx p521_tagged_ctx_t;
+/* --- Internal Tagged SHA-512 Helpers (src/hash.c, stack-allocated) --- */
+typedef struct {
+    p521_sha512_ctx_t sha;
+} p521_tagged_ctx_t;
 
-p521_tagged_ctx_t *p521_tagged_new(const char *tag);
-p521_tagged_ctx_t *p521_tagged_clone(const p521_tagged_ctx_t *src);
-void               p521_tagged_free(p521_tagged_ctx_t *t);
-p521_status_t      p521_tagged_update(p521_tagged_ctx_t *t, const uint8_t *data, size_t len);
-p521_status_t      p521_tagged_update_u32_be(p521_tagged_ctx_t *t, uint32_t v);
-p521_status_t      p521_tagged_update_u64_be(p521_tagged_ctx_t *t, uint64_t v);
-p521_status_t      p521_tagged_final(p521_tagged_ctx_t *t, uint8_t *out, size_t out_len);
-p521_status_t      p521_tagged_final_scalar(p521_ctx_t *ctx, p521_tagged_ctx_t *t,
+void          p521_tagged_init(p521_tagged_ctx_t *t, const char *tag);
+void          p521_tagged_update(p521_tagged_ctx_t *t, const uint8_t *data, size_t len);
+void          p521_tagged_update_u8(p521_tagged_ctx_t *t, uint8_t v);
+void          p521_tagged_update_u32_be(p521_tagged_ctx_t *t, uint32_t v);
+void          p521_tagged_update_u64_be(p521_tagged_ctx_t *t, uint64_t v);
+/** Finalize into 64-byte digest and zeroize `t`. */
+void          p521_tagged_final(p521_tagged_ctx_t *t, uint8_t out[P521_HASH_SIZE]);
+/**
+ * Finalize a 64-byte tagged SHA-512 Schnorr challenge into a canonical scalar
+ * without mod n reduction (since 2^512 < n), and zeroize `t`.
+ */
+p521_status_t p521_tagged_final_challenge(p521_ctx_t *ctx, p521_tagged_ctx_t *t,
+                                          p521_scalar_t *out);
+
+/**
+ * Dual counter-mode tagged SHA-512 context for 1024-bit wide scalar derivation:
+ *   hi = H_tag(0x00 || data)
+ *   lo = H_tag(0x01 || data)
+ *   scalar = int_be(hi || lo) mod n   (bias < 2^-503)
+ * Stack-allocated; supports cheap struct-copy cloning (e.g., FROST rho prefix).
+ */
+typedef struct {
+    p521_tagged_ctx_t hi;
+    p521_tagged_ctx_t lo;
+} p521_tagged_wide_ctx_t;
+
+void          p521_tagged_wide_init(p521_tagged_wide_ctx_t *w, const char *tag);
+void          p521_tagged_wide_update(p521_tagged_wide_ctx_t *w, const uint8_t *data, size_t len);
+void          p521_tagged_wide_update_u8(p521_tagged_wide_ctx_t *w, uint8_t v);
+void          p521_tagged_wide_update_u32_be(p521_tagged_wide_ctx_t *w, uint32_t v);
+void          p521_tagged_wide_update_u64_be(p521_tagged_wide_ctx_t *w, uint64_t v);
+/** Finalize into canonical scalar mod n and zeroize `w`. */
+p521_status_t p521_tagged_wide_final_scalar(p521_ctx_t *ctx, p521_tagged_wide_ctx_t *w,
                                             p521_scalar_t *out);
 
 #if defined(P521_INTERNAL_TESTING)
@@ -212,7 +251,7 @@ p521_status_t      p521_musig_nonce_gen_internal_det(
                        p521_ctx_t *ctx,
                        p521_musig_secnonce_t *secnonce,
                        uint8_t pubnonce[P521_MUSIG_PUBNONCE_SIZE],
-                       const uint8_t rand64[P521_AUX_RAND_SIZE],
+                       const uint8_t rand32[P521_AUX_RAND_SIZE],
                        const uint8_t seckey[P521_SCALAR_SIZE],
                        const uint8_t pubkey[P521_PUBKEY_SIZE],
                        const uint8_t agg_pk[P521_XONLY_PUBKEY_SIZE],
@@ -225,7 +264,7 @@ p521_status_t      p521_frost_nonce_gen_internal_det(
                        p521_frost_commitment_t *commitment_out,
                        const p521_frost_key_share_t *key_share,
                        const p521_frost_roster_t *roster,
-                       const uint8_t rand64[P521_AUX_RAND_SIZE]);
+                       const uint8_t rand32[P521_AUX_RAND_SIZE]);
 #endif
 
 #endif /* P521_BACKEND_H */

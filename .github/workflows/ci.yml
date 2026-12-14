@@ -78,7 +78,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake pkg-config libssl-dev clang
+          sudo apt-get install -y --no-install-recommends cmake clang
       - name: Configure
         env:
           CC: ${{ matrix.cc }}
@@ -110,7 +110,7 @@ jobs:
           sudo apt-get update
           CLANG_MAJOR="$(clang -dumpversion | cut -d. -f1)"
           sudo apt-get install -y --no-install-recommends \
-            cmake pkg-config libssl-dev clang "libclang-rt-${CLANG_MAJOR}-dev"
+            cmake clang "libclang-rt-${CLANG_MAJOR}-dev"
       - name: Configure & build fuzzer
         env:
           CC: clang
@@ -135,13 +135,9 @@ jobs:
         env:
           CFLAGS: -Werror
         run: |
-          OPENSSL_PREFIX="$(brew --prefix openssl@3)"
-          PKG_CONFIG_PATH="${OPENSSL_PREFIX}/lib/pkgconfig" \
-            cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOPENSSL_ROOT_DIR="${OPENSSL_PREFIX}"
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build -j
       - name: Test
         run: ctest --test-dir build --output-on-failure
       - name: Check installed ABI and FROST interoperability
-        run: |
-          OPENSSL_PREFIX="$(brew --prefix openssl@3)"
-          PKG_CONFIG_PATH="${OPENSSL_PREFIX}/lib/pkgconfig" python3 -B verification/check_release.py
+        run: python3 -B verification/check_release.py
