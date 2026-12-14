@@ -53,7 +53,11 @@ typedef enum {
 
 typedef struct p521_ctx p521_ctx_t;
 
-/** Create a new P-521 context. Caller owns and must free with p521_ctx_destroy. */
+/**
+ * Create a new P-521 context. Caller owns and must free with p521_ctx_destroy.
+ * THREAD SAFETY: Once created, a `p521_ctx_t` is immutable and safe to share
+ * concurrently across threads without external locking.
+ */
 p521_ctx_t *p521_ctx_create(void);
 
 /** Destroy a P-521 context and release backend resources. */

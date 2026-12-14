@@ -5,6 +5,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <openssl/err.h>
+#if defined(P521_HAVE_THREADS) && (defined(__unix__) || defined(__APPLE__))
+#include <pthread.h>
+#define P521_RUN_PTHREAD_TEST 1
+#endif
+
 #define CHECK(cond)                                                              \
     do {                                                                         \
         if (!(cond)) {                                                           \
@@ -76,11 +82,28 @@ static void test_keys_and_points(p521_ctx_t *ctx) {
     bad_pk[0] = 0x04;
     CHECK(p521_pubkey_verify(ctx, bad_pk) == P521_ERR_INVALID_POINT);
 
-    /* Non-canonical x >= p (p = 2^521 - 1) */
+    /* Non-canonical x >= p (p = 2^521 - 1) and x > p */
     uint8_t bad_x[P521_XONLY_PUBKEY_SIZE];
     memset(bad_x, 0xFF, sizeof(bad_x));
     bad_x[0] = 0x01; /* exactly 2^521 - 1 == p */
     CHECK(p521_xonly_pubkey_verify(ctx, bad_x) == P521_ERR_INVALID_POINT);
+    bad_x[0] = 0x02; /* top 7 bits non-zero */
+    CHECK(p521_xonly_pubkey_verify(ctx, bad_x) == P521_ERR_INVALID_POINT);
+
+    /* p - 1 is canonical (< p); find a canonical x < p that is NOT on the curve
+     * and verify OpenSSL's thread-local ERR stack remains completely clean! */
+    ERR_clear_error();
+    uint8_t non_curve_x[P521_XONLY_PUBKEY_SIZE] = {0};
+    int saw_non_residue = 0;
+    for (uint8_t cand = 1; cand < 32; ++cand) {
+        non_curve_x[P521_XONLY_PUBKEY_SIZE - 1] = cand;
+        if (p521_xonly_pubkey_verify(ctx, non_curve_x) == P521_ERR_INVALID_POINT) {
+            saw_non_residue = 1;
+            break;
+        }
+    }
+    CHECK(saw_non_residue == 1);
+    CHECK(ERR_peek_error() == 0);
 }
 
 /* ============================================================================
@@ -566,6 +589,45 @@ static void test_bip32(p521_ctx_t *ctx) {
     CHECK(p521_schnorr_verify(ctx, sig, msg, sizeof(msg) - 1, pub_child2.pubkey + 1) == P521_OK);
 }
 
+#if defined(P521_RUN_PTHREAD_TEST)
+typedef struct {
+    p521_ctx_t *ctx;
+    uint32_t thread_id;
+} thread_test_arg_t;
+
+static void *concurrent_ctx_worker(void *arg) {
+    const thread_test_arg_t *ta = (const thread_test_arg_t *)arg;
+    uint8_t sk[P521_SCALAR_SIZE];
+    uint8_t xpk[P521_XONLY_PUBKEY_SIZE];
+    uint8_t sig[P521_SIG_SIZE];
+    uint8_t msg[16];
+    memset(msg, (int)(ta->thread_id + 1U), sizeof(msg));
+
+    for (int iter = 0; iter < 8; ++iter) {
+        CHECK(p521_seckey_generate(ta->ctx, sk) == P521_OK);
+        CHECK(p521_xonly_pubkey_create(ta->ctx, xpk, NULL, sk) == P521_OK);
+        CHECK(p521_schnorr_sign(ta->ctx, sig, msg, sizeof(msg), sk, NULL) == P521_OK);
+        CHECK(p521_schnorr_verify(ta->ctx, sig, msg, sizeof(msg), xpk) == P521_OK);
+    }
+    return NULL;
+}
+
+static void test_thread_safety(p521_ctx_t *ctx) {
+    printf("[7/7] Testing concurrent multi-threaded sign/verify on shared p521_ctx_t...\n");
+    enum { N_THREADS = 4 };
+    pthread_t tids[N_THREADS];
+    thread_test_arg_t args[N_THREADS];
+    for (uint32_t i = 0; i < N_THREADS; ++i) {
+        args[i].ctx = ctx;
+        args[i].thread_id = i;
+        CHECK(pthread_create(&tids[i], NULL, concurrent_ctx_worker, &args[i]) == 0);
+    }
+    for (uint32_t i = 0; i < N_THREADS; ++i) {
+        CHECK(pthread_join(tids[i], NULL) == 0);
+    }
+}
+#endif
+
 int main(void) {
     p521_ctx_t *ctx = p521_ctx_create();
     CHECK(ctx != NULL);
@@ -576,6 +638,9 @@ int main(void) {
     test_musig2(ctx);
     test_frost(ctx);
     test_bip32(ctx);
+#if defined(P521_RUN_PTHREAD_TEST)
+    test_thread_safety(ctx);
+#endif
 
     p521_ctx_destroy(ctx);
     printf("\nALL TESTS PASSED.\n");
