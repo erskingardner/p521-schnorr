@@ -90,21 +90,13 @@ p521_status_t p521_xonly_pubkey_from_pubkey(p521_ctx_t *ctx,
 
 p521_status_t p521_pubkey_verify(p521_ctx_t *ctx, const uint8_t pubkey[P521_PUBKEY_SIZE]) {
     if (!ctx || !pubkey) return P521_ERR_INVALID_ARG;
-    p521_point_t *P = p521_point_new(ctx);
-    if (!P) return P521_ERR_ALLOC;
-    p521_status_t st = p521_point_from_compressed(ctx, P, pubkey);
-    p521_point_free(P);
-    return st;
+    return p521_point_check_compressed(ctx, pubkey);
 }
 
 p521_status_t p521_xonly_pubkey_verify(p521_ctx_t *ctx,
                                        const uint8_t xonly_pk[P521_XONLY_PUBKEY_SIZE]) {
     if (!ctx || !xonly_pk) return P521_ERR_INVALID_ARG;
-    p521_point_t *P = p521_point_new(ctx);
-    if (!P) return P521_ERR_ALLOC;
-    p521_status_t st = p521_point_from_xonly(ctx, P, xonly_pk);
-    p521_point_free(P);
-    return st;
+    return p521_point_check_xonly(ctx, xonly_pk);
 }
 
 p521_status_t p521_keypair_create(p521_ctx_t *ctx,
@@ -353,10 +345,9 @@ p521_status_t p521_schnorr_verify(p521_ctx_t *ctx,
 
     p521_point_t  *P = p521_point_new(ctx);
     p521_point_t  *R = p521_point_new(ctx);
-    p521_scalar_t s, e, neg_e;
+    p521_scalar_t s, e;
     memset(&s, 0, sizeof(s));
     memset(&e, 0, sizeof(e));
-    memset(&neg_e, 0, sizeof(neg_e));
     p521_tagged_ctx_t *h = NULL;
 
     if (!P || !R) {
@@ -364,11 +355,9 @@ p521_status_t p521_schnorr_verify(p521_ctx_t *ctx,
         goto cleanup;
     }
 
-    if (p521_point_from_xonly(ctx, P, xonly_pk) != P521_OK) {
-        st = P521_ERR_VERIFY_FAILED;
-        goto cleanup;
-    }
-    if (p521_scalar_from_bytes(ctx, &s, s_bytes) != P521_OK) {
+    if (p521_point_from_xonly(ctx, P, xonly_pk) != P521_OK ||
+        p521_point_from_xonly(ctx, R, r_bytes) != P521_OK ||
+        p521_scalar_from_bytes(ctx, &s, s_bytes) != P521_OK) {
         st = P521_ERR_VERIFY_FAILED;
         goto cleanup;
     }
@@ -385,14 +374,8 @@ p521_status_t p521_schnorr_verify(p521_ctx_t *ctx,
     p521_tagged_free(h);
     h = NULL;
 
-    /* R = s*G + (-e)*P */
-    if (p521_scalar_neg(ctx, &neg_e, &e) != P521_OK ||
-        p521_point_mul_add(ctx, R, &s, &neg_e, P) != P521_OK) {
-        st = P521_ERR_BACKEND;
-        goto cleanup;
-    }
-
-    if (p521_point_verify_xonly_even(ctx, R, r_bytes)) {
+    /* Check s*G - e*P == R (even y) via Antipa Half-GCD (261 doublings, 0 final inv) */
+    if (p521_point_verify_schnorr_eq(ctx, &s, &e, P, R)) {
         st = P521_OK;
     } else {
         st = P521_ERR_VERIFY_FAILED;
@@ -404,7 +387,6 @@ cleanup:
     p521_point_free(R);
     p521_scalar_clear(&s);
     p521_scalar_clear(&e);
-    p521_scalar_clear(&neg_e);
     return st;
 }
 

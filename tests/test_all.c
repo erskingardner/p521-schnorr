@@ -460,30 +460,183 @@ static void test_keys_and_points(p521_ctx_t *ctx) {
         CHECK(p521_point_mul_add(ctx, R1, &sc_zero, &sc_zero, G_pt) == P521_OK);
         CHECK(p521_point_is_infinity(ctx, R1) == 1);
 
-        /* Pippenger bucket-level cancellation to infinity & equal-point doubling (n_terms = 40 > 36) */
+        /* Strauss w=6 (n_terms = 160) & XYZZ Pippenger (n_terms = 164 > 160) cancellation + doubling */
         {
-            p521_scalar_t cancel_s[40];
-            p521_point_t *cancel_p[40];
-            for (size_t i = 0; i < 20; ++i) {
+            p521_scalar_t cancel_s[164];
+            p521_point_t *cancel_p[164];
+            for (size_t i = 0; i < 82; ++i) {
                 cancel_s[2U * i] = s_rand;
                 cancel_s[2U * i + 1U] = s_rand;
                 cancel_p[2U * i] = G_pt;
                 cancel_p[2U * i + 1U] = neg_G;
             }
-            CHECK(p521_point_msm(ctx, R1, NULL, 40U, cancel_s, cancel_p) == P521_OK);
+            /* Exact boundary of Co-Z Strauss (160 terms) */
+            CHECK(p521_point_msm(ctx, R1, NULL, 160U, cancel_s, cancel_p) == P521_OK);
+            CHECK(p521_point_is_infinity(ctx, R1) == 1);
+            /* XYZZ Pippenger path (164 > 160 terms): bucket-level cancellation to infinity */
+            CHECK(p521_point_msm(ctx, R1, NULL, 164U, cancel_s, cancel_p) == P521_OK);
             CHECK(p521_point_is_infinity(ctx, R1) == 1);
 
-            /* All 40 terms identical: forces bucket doubling in every window */
-            for (size_t i = 0; i < 40; ++i) {
+            /* All 164 terms identical: forces XYZZ bucket doubling in every window */
+            for (size_t i = 0; i < 164; ++i) {
                 cancel_s[i] = s_rand;
                 cancel_p[i] = G_pt;
             }
-            p521_scalar_t sc_40, exp_s;
-            CHECK(p521_scalar_from_u64(&sc_40, 40) == P521_OK);
-            CHECK(p521_scalar_mul(ctx, &exp_s, &sc_40, &s_rand) == P521_OK);
-            CHECK(p521_point_msm(ctx, R1, NULL, 40U, cancel_s, cancel_p) == P521_OK);
+            p521_scalar_t sc_164, exp_s;
+            CHECK(p521_scalar_from_u64(&sc_164, 164) == P521_OK);
+            CHECK(p521_scalar_mul(ctx, &exp_s, &sc_164, &s_rand) == P521_OK);
+            CHECK(p521_point_msm(ctx, R1, NULL, 164U, cancel_s, cancel_p) == P521_OK);
             CHECK(p521_point_mul_gen(ctx, R2, &exp_s) == P521_OK);
             CHECK(p521_point_equal(ctx, R1, R2) == 1);
+
+            /* Short-scalar (< 260-bit) Strauss w=5 + split-G path */
+            p521_scalar_t short_s[4];
+            p521_point_t *short_p[4] = { G_pt, neg_G, G_pt, G_pt };
+            CHECK(p521_scalar_from_u64(&short_s[0], 7) == P521_OK);
+            CHECK(p521_scalar_from_u64(&short_s[1], 3) == P521_OK);
+            CHECK(p521_scalar_from_u64(&short_s[2], 11) == P521_OK);
+            CHECK(p521_scalar_from_u64(&short_s[3], 5) == P521_OK);
+            /* s_rand*G + (7 - 3 + 11 + 5)*G = (s_rand + 20)*G */
+            p521_scalar_t sc_20, exp_short;
+            CHECK(p521_scalar_from_u64(&sc_20, 20) == P521_OK);
+            CHECK(p521_scalar_add(ctx, &exp_short, &s_rand, &sc_20) == P521_OK);
+            CHECK(p521_point_msm(ctx, R1, &s_rand, 4U, short_s, short_p) == P521_OK);
+            CHECK(p521_point_mul_gen(ctx, R2, &exp_short) == P521_OK);
+            CHECK(p521_point_equal(ctx, R1, R2) == 1);
+        }
+
+        /* CT Jacobian p521_point_mul edge cases: P=O, in-place aliasing r==p */
+        CHECK(p521_point_mul(ctx, R1, &s_rand, inf_pt) == P521_OK);
+        CHECK(p521_point_is_infinity(ctx, R1) == 1);
+        CHECK(p521_point_copy(R1, G_pt) == P521_OK);
+        CHECK(p521_point_mul(ctx, R1, &s_rand, R1) == P521_OK);
+        CHECK(p521_point_mul_gen(ctx, R2, &s_rand) == P521_OK);
+        CHECK(p521_point_equal(ctx, R1, R2) == 1);
+
+        /* Jacobi pubkey validation parity with full point decompression */
+        {
+            uint8_t cand[P521_PUBKEY_SIZE];
+            p521_point_t *tmp_pt = p521_point_new(ctx);
+            CHECK(tmp_pt != NULL);
+            CHECK(p521_point_to_compressed(ctx, cand, G_pt) == P521_OK);
+            CHECK(p521_point_check_compressed(ctx, cand) == P521_OK);
+            CHECK(p521_point_check_xonly(ctx, cand + 1) == P521_OK);
+            cand[0] ^= 0x01U; /* flip parity: still on curve */
+            CHECK(p521_point_check_compressed(ctx, cand) == P521_OK);
+            cand[0] = 0x04U; /* bad prefix */
+            CHECK(p521_point_check_compressed(ctx, cand) == P521_ERR_INVALID_POINT);
+            /* Sweep 32 consecutive x coordinates (hits both QR and non-QR values) */
+            cand[0] = 0x02U;
+            memset(cand + 1, 0, P521_XONLY_PUBKEY_SIZE);
+            for (uint8_t xlo = 0; xlo < 32U; ++xlo) {
+                cand[P521_PUBKEY_SIZE - 1] = xlo;
+                p521_status_t st_chk = p521_point_check_compressed(ctx, cand);
+                p521_status_t st_dec = p521_point_from_compressed(ctx, tmp_pt, cand);
+                CHECK(st_chk == st_dec);
+                CHECK(p521_point_check_xonly(ctx, cand + 1) == st_dec);
+            }
+            /* Non-canonical x == p (2^521 - 1) must be rejected */
+            memset(cand + 1, 0xFF, P521_XONLY_PUBKEY_SIZE);
+            cand[1] = 0x01U;
+            CHECK(p521_point_check_compressed(ctx, cand) == P521_ERR_INVALID_POINT);
+            CHECK(p521_point_check_xonly(ctx, cand + 1) == P521_ERR_INVALID_POINT);
+            p521_point_free(tmp_pt);
+        }
+
+        /* Batch point serialization: n=0, 1, 20 (> stack fast path 16), and infinity rejection */
+        {
+            p521_point_t *bpts[20];
+            uint8_t bout[20][P521_PUBKEY_SIZE];
+            uint8_t *bptrs[20];
+            for (size_t i = 0; i < 20; ++i) {
+                bpts[i] = p521_point_new(ctx);
+                CHECK(bpts[i] != NULL);
+                p521_scalar_t ki;
+                CHECK(p521_scalar_from_u64(&ki, (uint64_t)(i + 1U)) == P521_OK);
+                CHECK(p521_point_mul_gen(ctx, bpts[i], &ki) == P521_OK);
+                bptrs[i] = bout[i];
+            }
+            CHECK(p521_points_to_compressed_batch(ctx, NULL, NULL, 0U) == P521_OK);
+            CHECK(p521_points_to_compressed_batch(ctx, bptrs, bpts, 1U) == P521_OK);
+            CHECK(p521_points_to_compressed_batch(ctx, bptrs, bpts, 20U) == P521_OK);
+            for (size_t i = 0; i < 20; ++i) {
+                uint8_t ref_c[P521_PUBKEY_SIZE];
+                CHECK(p521_point_to_compressed(ctx, ref_c, bpts[i]) == P521_OK);
+                CHECK(memcmp(bout[i], ref_c, P521_PUBKEY_SIZE) == 0);
+            }
+            p521_point_t *bad_bpts[3] = { bpts[0], inf_pt, bpts[2] };
+            CHECK(p521_points_to_compressed_batch(ctx, bptrs, bad_bpts, 3U) == P521_ERR_INVALID_POINT);
+            for (size_t i = 0; i < 20; ++i) p521_point_free(bpts[i]);
+        }
+
+        /* Antipa Half-GCD Schnorr equation verifier: edge scalars, inf, and tampered inputs */
+        {
+            p521_scalar_t a_sk, a_k, a_s, a_tmp;
+            p521_point_t *a_P = p521_point_new(ctx);
+            p521_point_t *a_R = p521_point_new(ctx);
+            CHECK(a_P && a_R);
+            CHECK(p521_scalar_random(ctx, &a_sk) == P521_OK);
+            CHECK(p521_scalar_random(ctx, &a_k) == P521_OK);
+            CHECK(p521_point_mul_gen(ctx, a_P, &a_sk) == P521_OK);
+            CHECK(p521_point_mul_gen(ctx, a_R, &a_k) == P521_OK);
+
+            /* Edge challenges including 0, 1, 2^260-1, 2^260, 2^260+1, n-1, random */
+            p521_scalar_t e_cases[8];
+            e_cases[0] = sc_zero;
+            e_cases[1] = sc_one;
+            e_cases[2] = nm1_sc;
+            e_cases[3] = nm2_sc;
+            e_cases[4] = s_rand;
+            memset(&e_cases[5], 0, sizeof(e_cases[5]));
+            e_cases[5].d[4] = 0x10ULL; /* 2^260 */
+            CHECK(p521_scalar_sub(ctx, &e_cases[6], &e_cases[5], &sc_one) == P521_OK); /* 2^260 - 1 */
+            CHECK(p521_scalar_add(ctx, &e_cases[7], &e_cases[5], &sc_one) == P521_OK); /* 2^260 + 1 */
+
+            for (size_t i = 0; i < 8; ++i) {
+                CHECK(p521_scalar_mul(ctx, &a_tmp, &e_cases[i], &a_sk) == P521_OK);
+                CHECK(p521_scalar_add(ctx, &a_s, &a_k, &a_tmp) == P521_OK);
+                CHECK(p521_point_verify_schnorr_eq(ctx, &a_s, &e_cases[i], a_P, a_R) == 1);
+                CHECK(p521_scalar_add(ctx, &a_tmp, &a_s, &sc_one) == P521_OK);
+                CHECK(p521_point_verify_schnorr_eq(ctx, &a_tmp, &e_cases[i], a_P, a_R) == 0);
+            }
+            /* R == O edge case: s*G - e*P == O when s == e*sk */
+            CHECK(p521_scalar_mul(ctx, &a_s, &s_rand, &a_sk) == P521_OK);
+            CHECK(p521_point_verify_schnorr_eq(ctx, &a_s, &s_rand, a_P, inf_pt) == 1);
+            CHECK(p521_point_verify_schnorr_eq(ctx, &a_k, &s_rand, a_P, inf_pt) == 0);
+            /* P == O edge case: s*G == R when s == k */
+            CHECK(p521_point_verify_schnorr_eq(ctx, &a_k, &s_rand, inf_pt, a_R) == 1);
+            CHECK(p521_point_verify_schnorr_eq(ctx, &sc_zero, &s_rand, inf_pt, inf_pt) == 1);
+
+            p521_point_free(a_P);
+            p521_point_free(a_R);
+        }
+
+        /* Jacobian Horner polynomial evaluation: x=0, x=1, x=77, affine + projective + infinity */
+        {
+            p521_point_t *cpts[4];
+            for (size_t i = 0; i < 4; ++i) {
+                cpts[i] = p521_point_new(ctx);
+                CHECK(cpts[i] != NULL);
+            }
+            p521_scalar_t csc[4];
+            CHECK(p521_scalar_from_u64(&csc[0], 3) == P521_OK);
+            CHECK(p521_scalar_from_u64(&csc[1], 0) == P521_OK); /* infinity middle coeff */
+            CHECK(p521_scalar_from_u64(&csc[2], 5) == P521_OK);
+            CHECK(p521_scalar_from_u64(&csc[3], 11) == P521_OK);
+            for (size_t i = 0; i < 4; ++i) {
+                CHECK(p521_point_mul_gen(ctx, cpts[i], &csc[i]) == P521_OK);
+            }
+            CHECK(p521_point_eval_poly_u32(ctx, R1, cpts, 0U, 77U) == P521_OK);
+            CHECK(p521_point_is_infinity(ctx, R1) == 1);
+            CHECK(p521_point_eval_poly_u32(ctx, R1, cpts, 4U, 0U) == P521_OK);
+            CHECK(p521_point_equal(ctx, R1, cpts[0]) == 1);
+            /* 3 + 0*77 + 5*77^2 + 11*77^3 = 3 + 29645 + 5021863 = 5051511 */
+            CHECK(p521_point_eval_poly_u32(ctx, R1, cpts, 4U, 77U) == P521_OK);
+            p521_scalar_t exp_poly;
+            CHECK(p521_scalar_from_u64(&exp_poly, 5051511ULL) == P521_OK);
+            CHECK(p521_point_mul_gen(ctx, R2, &exp_poly) == P521_OK);
+            CHECK(p521_point_equal(ctx, R1, R2) == 1);
+            for (size_t i = 0; i < 4; ++i) p521_point_free(cpts[i]);
         }
 
         /* Direct verify_xonly_even checks: even-Y, odd-Y (reject), wrong-X (reject), inf, non-canonical */
@@ -985,8 +1138,8 @@ static void test_musig2(p521_ctx_t *ctx) {
     uint8_t pubnonces[N_SIGNERS][P521_MUSIG_PUBNONCE_SIZE];
     const uint8_t *pn_ptrs[N_SIGNERS];
 
-    /* Two nonce points precede public-key validation and key derivation. */
-    for (size_t i = 3; i <= 4; ++i) {
+    /* Two nonce points precede key derivation (pubkey validation uses no heap point). */
+    for (size_t i = 1; i <= 3; ++i) {
         p521_test_fail_nth_point_alloc(i);
         CHECK(p521_musig_nonce_gen(ctx, &secnonces[0], pubnonces[0], NULL, sks[0], pks[0],
                                    agg_xpk, msg, sizeof(msg) - 1, NULL, 0) == P521_ERR_ALLOC);
@@ -1004,7 +1157,7 @@ static void test_musig2(p521_ctx_t *ctx) {
     CHECK(p521_musig_nonce_agg(ctx, aggnonce, pn_ptrs, N_SIGNERS) == P521_OK);
 
     p521_musig_session_t session;
-    p521_test_fail_nth_point_alloc(5); /* aggregate key validation */
+    p521_test_fail_nth_point_alloc(4); /* bR2 scratch point */
     CHECK(p521_musig_nonce_process(ctx, &session, aggnonce, msg, sizeof(msg) - 1, &keyagg) == P521_ERR_ALLOC);
     CHECK(p521_musig_nonce_process(ctx, &session, aggnonce, msg, sizeof(msg) - 1, &keyagg) == P521_OK);
 
@@ -1023,7 +1176,7 @@ static void test_musig2(p521_ctx_t *ctx) {
         psig_ptrs[i] = psigs[i];
     }
 
-    p521_test_fail_nth_point_alloc(5); /* session key validation */
+    p521_test_fail_nth_point_alloc(4); /* verification scratch point */
     CHECK(p521_musig_partial_sig_verify(ctx, psigs[0], pubnonces[0], pks[0], &keyagg, &session) == P521_ERR_ALLOC);
     uint8_t bad_final_sig[P521_SIG_SIZE];
     p521_test_fail_nth_point_alloc(2);
@@ -1333,6 +1486,47 @@ static void test_frost(p521_ctx_t *ctx) {
         CHECK(p521_frost_aggregate(ctx, fsig, ks[0].group_pubkey, cm, 2, zs, 2, ps, fmsg, fmsg_len) == P521_OK);
         CHECK(memcmp(fsig, exp_fsig, P521_SIG_SIZE) == 0);
         CHECK(p521_schnorr_verify(ctx, fsig, fmsg, fmsg_len, ks[0].group_pubkey + 1) == P521_OK);
+
+        /* Unchecked mode (pub_shares == NULL) must produce the identical signature */
+        uint8_t fsig_un[P521_SIG_SIZE];
+        CHECK(p521_frost_aggregate(ctx, fsig_un, ks[0].group_pubkey, cm, 2, zs, 2, NULL, fmsg, fmsg_len) == P521_OK);
+        CHECK(memcmp(fsig_un, exp_fsig, P521_SIG_SIZE) == 0);
+
+        /* Folded aggregate-equation check must reject valid shares paired with inconsistent pub_shares */
+        p521_frost_pub_share_t fake_ps[2] = { ps[0], ps[1] };
+        uint8_t fake_sk[P521_SCALAR_SIZE];
+        CHECK(p521_seckey_generate(ctx, fake_sk) == P521_OK);
+        CHECK(p521_pubkey_create(ctx, fake_ps[0].public_share, fake_sk) == P521_OK);
+        CHECK(p521_frost_aggregate(ctx, fsig_un, ks[0].group_pubkey, cm, 2, zs, 2, fake_ps, fmsg, fmsg_len) == P521_ERR_VERIFY_FAILED);
+        CHECK(all_zero(fsig_un, sizeof(fsig_un)));
+
+        /* Even if individual share equations are forged to match fake_ps (valid per-share check,
+         * wrong Lagrange sum != group_pubkey), the folded w_agg check MUST still reject! */
+        {
+            p521_frost_key_share_t rogue_ks[2] = { ks[0], ks[1] };
+            p521_frost_pub_share_t rogue_ps[2] = { ps[0], ps[1] };
+            p521_scalar_t d1, d2, one_s;
+            CHECK(p521_scalar_from_bytes(ctx, &d1, rogue_ks[0].secret_share) == P521_OK);
+            CHECK(p521_scalar_from_bytes(ctx, &d2, rogue_ks[1].secret_share) == P521_OK);
+            CHECK(p521_scalar_from_u64(&one_s, 1) == P521_OK);
+            CHECK(p521_scalar_add(ctx, &d1, &d1, &one_s) == P521_OK);
+            CHECK(p521_scalar_to_bytes(ctx, rogue_ks[0].secret_share, &d1) == P521_OK);
+            CHECK(p521_pubkey_create(ctx, rogue_ks[0].public_share, rogue_ks[0].secret_share) == P521_OK);
+            memcpy(rogue_ps[0].public_share, rogue_ks[0].public_share, P521_PUBKEY_SIZE);
+
+            p521_frost_secnonce_t rsn[2];
+            p521_frost_commitment_t rcm[2];
+            CHECK(p521_frost_nonce_gen_internal_det(ctx, &rsn[0], &rcm[0], &rogue_ks[0], &roster, fn1_seed) == P521_OK);
+            CHECK(p521_frost_nonce_gen_internal_det(ctx, &rsn[1], &rcm[1], &rogue_ks[1], &roster, fn3_seed) == P521_OK);
+            p521_frost_sig_share_t rzs[2];
+            CHECK(p521_frost_sign_share(ctx, &rzs[0], &rsn[0], &rogue_ks[0], rcm, 2, fmsg, fmsg_len) == P521_OK);
+            CHECK(p521_frost_sign_share(ctx, &rzs[1], &rsn[1], &rogue_ks[1], rcm, 2, fmsg, fmsg_len) == P521_OK);
+            /* Both individual shares verify against rogue_ps, yet Lagrange(rogue_ps) != group_pubkey */
+            CHECK(p521_frost_verify_share(ctx, &rzs[0], &rogue_ps[0], ks[0].group_pubkey, rcm, 2, fmsg, fmsg_len) == P521_OK);
+            CHECK(p521_frost_verify_share(ctx, &rzs[1], &rogue_ps[1], ks[0].group_pubkey, rcm, 2, fmsg, fmsg_len) == P521_OK);
+            CHECK(p521_frost_aggregate(ctx, fsig_un, ks[0].group_pubkey, rcm, 2, rzs, 2, rogue_ps, fmsg, fmsg_len) == P521_ERR_VERIFY_FAILED);
+            CHECK(all_zero(fsig_un, sizeof(fsig_un)));
+        }
     }
     {
         uint8_t b0[P521_SCALAR_SIZE];
@@ -1401,6 +1595,47 @@ static void test_frost(p521_ctx_t *ctx) {
         CHECK(p521_frost_aggregate(ctx, fsig, ks[0].group_pubkey, cm, 2, zs, 2, ps, fmsg, fmsg_len) == P521_OK);
         CHECK(memcmp(fsig, exp_fsig, P521_SIG_SIZE) == 0);
         CHECK(p521_schnorr_verify(ctx, fsig, fmsg, fmsg_len, ks[0].group_pubkey + 1) == P521_OK);
+
+        /* Unchecked mode (pub_shares == NULL) must produce the identical signature */
+        uint8_t fsig_un[P521_SIG_SIZE];
+        CHECK(p521_frost_aggregate(ctx, fsig_un, ks[0].group_pubkey, cm, 2, zs, 2, NULL, fmsg, fmsg_len) == P521_OK);
+        CHECK(memcmp(fsig_un, exp_fsig, P521_SIG_SIZE) == 0);
+
+        /* Folded aggregate-equation check must reject valid shares paired with inconsistent pub_shares */
+        p521_frost_pub_share_t fake_ps[2] = { ps[0], ps[1] };
+        uint8_t fake_sk[P521_SCALAR_SIZE];
+        CHECK(p521_seckey_generate(ctx, fake_sk) == P521_OK);
+        CHECK(p521_pubkey_create(ctx, fake_ps[0].public_share, fake_sk) == P521_OK);
+        CHECK(p521_frost_aggregate(ctx, fsig_un, ks[0].group_pubkey, cm, 2, zs, 2, fake_ps, fmsg, fmsg_len) == P521_ERR_VERIFY_FAILED);
+        CHECK(all_zero(fsig_un, sizeof(fsig_un)));
+
+        /* Even if individual share equations are forged to match fake_ps (valid per-share check,
+         * wrong Lagrange sum != group_pubkey), the folded w_agg check MUST still reject! */
+        {
+            p521_frost_key_share_t rogue_ks[2] = { ks[0], ks[1] };
+            p521_frost_pub_share_t rogue_ps[2] = { ps[0], ps[1] };
+            p521_scalar_t d1, d2, one_s;
+            CHECK(p521_scalar_from_bytes(ctx, &d1, rogue_ks[0].secret_share) == P521_OK);
+            CHECK(p521_scalar_from_bytes(ctx, &d2, rogue_ks[1].secret_share) == P521_OK);
+            CHECK(p521_scalar_from_u64(&one_s, 1) == P521_OK);
+            CHECK(p521_scalar_add(ctx, &d1, &d1, &one_s) == P521_OK);
+            CHECK(p521_scalar_to_bytes(ctx, rogue_ks[0].secret_share, &d1) == P521_OK);
+            CHECK(p521_pubkey_create(ctx, rogue_ks[0].public_share, rogue_ks[0].secret_share) == P521_OK);
+            memcpy(rogue_ps[0].public_share, rogue_ks[0].public_share, P521_PUBKEY_SIZE);
+
+            p521_frost_secnonce_t rsn[2];
+            p521_frost_commitment_t rcm[2];
+            CHECK(p521_frost_nonce_gen_internal_det(ctx, &rsn[0], &rcm[0], &rogue_ks[0], &roster, s_three) == P521_OK);
+            CHECK(p521_frost_nonce_gen_internal_det(ctx, &rsn[1], &rcm[1], &rogue_ks[1], &roster, s_four) == P521_OK);
+            p521_frost_sig_share_t rzs[2];
+            CHECK(p521_frost_sign_share(ctx, &rzs[0], &rsn[0], &rogue_ks[0], rcm, 2, fmsg, fmsg_len) == P521_OK);
+            CHECK(p521_frost_sign_share(ctx, &rzs[1], &rsn[1], &rogue_ks[1], rcm, 2, fmsg, fmsg_len) == P521_OK);
+            /* Both individual shares verify against rogue_ps, yet Lagrange(rogue_ps) != group_pubkey */
+            CHECK(p521_frost_verify_share(ctx, &rzs[0], &rogue_ps[0], ks[0].group_pubkey, rcm, 2, fmsg, fmsg_len) == P521_OK);
+            CHECK(p521_frost_verify_share(ctx, &rzs[1], &rogue_ps[1], ks[0].group_pubkey, rcm, 2, fmsg, fmsg_len) == P521_OK);
+            CHECK(p521_frost_aggregate(ctx, fsig_un, ks[0].group_pubkey, rcm, 2, rzs, 2, rogue_ps, fmsg, fmsg_len) == P521_ERR_VERIFY_FAILED);
+            CHECK(all_zero(fsig_un, sizeof(fsig_un)));
+        }
     }
 
     /* 5a. Trusted dealer 3-of-5 */

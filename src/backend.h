@@ -84,9 +84,28 @@ int            p521_point_equal(p521_ctx_t *ctx, const p521_point_t *a, const p5
 p521_status_t  p521_point_from_compressed(p521_ctx_t *ctx, p521_point_t *out,
                                           const uint8_t in[P521_PUBKEY_SIZE]);
 
+/**
+ * Fast public-input validation of a 67-byte compressed or 66-byte x-only pubkey
+ * using the Lehmer Jacobi symbol instead of full square-root decompression.
+ * NOTE: Variable-time; use ONLY on public keys.
+ */
+p521_status_t  p521_point_check_compressed(p521_ctx_t *ctx,
+                                           const uint8_t in[P521_PUBKEY_SIZE]);
+p521_status_t  p521_point_check_xonly(p521_ctx_t *ctx,
+                                      const uint8_t x[P521_XONLY_PUBKEY_SIZE]);
+
 /** Serialize non-infinity point to 67-byte SEC1 compressed format. */
 p521_status_t  p521_point_to_compressed(p521_ctx_t *ctx, uint8_t out[P521_PUBKEY_SIZE],
                                         const p521_point_t *p);
+
+/**
+ * Constant-time batch serialization of n non-infinity points to 67-byte SEC1
+ * compressed format using a single constant-time inversion.
+ */
+p521_status_t  p521_points_to_compressed_batch(p521_ctx_t *ctx,
+                                               uint8_t *const *outs,
+                                               p521_point_t *const *pts,
+                                               size_t n);
 
 /** Lift 66-byte x-only coordinate (x < p) to the unique curve point with even y. */
 p521_status_t  p521_point_from_xonly(p521_ctx_t *ctx, p521_point_t *out,
@@ -114,12 +133,33 @@ p521_status_t  p521_point_add(p521_ctx_t *ctx, p521_point_t *r,
                               const p521_point_t *a, const p521_point_t *b);
 p521_status_t  p521_point_neg(p521_ctx_t *ctx, p521_point_t *r, const p521_point_t *a);
 
-/** Compute r = k * G in constant time (complete RCB mixed-affine signed 5-bit comb). */
+/** Compute r = k * G in constant time (signed 5-bit affine comb in Jacobian with offset B). */
 p521_status_t  p521_point_mul_gen(p521_ctx_t *ctx, p521_point_t *r, const p521_scalar_t *k);
 
-/** Compute r = k * P in constant time (complete RCB projective 4-bit window). */
+/** Compute r = k * P in constant time (complete Jacobian mixed-affine signed 5-bit window). */
 p521_status_t  p521_point_mul(p521_ctx_t *ctx, p521_point_t *r,
                               const p521_scalar_t *k, const p521_point_t *p);
+
+/**
+ * Verify public Schnorr equation s * G - e * P == R using Antipa Half-GCD
+ * (261-bit split-G 4-term Strauss wNAF in Jacobian coordinates).
+ * Returns 1 if equal, 0 otherwise.
+ * NOTE: Variable-time; use ONLY on public verification inputs.
+ */
+int            p521_point_verify_schnorr_eq(p521_ctx_t *ctx,
+                                            const p521_scalar_t *s,
+                                            const p521_scalar_t *e,
+                                            const p521_point_t *P,
+                                            const p521_point_t *R);
+
+/**
+ * Evaluate public polynomial sum_{k=0}^{n_coeffs-1} (x_id^k) * coeffs[k]
+ * completely in Jacobian coordinates (Horner's method).
+ * NOTE: Variable-time; use ONLY on public VSS commitments.
+ */
+p521_status_t  p521_point_eval_poly_u32(p521_ctx_t *ctx, p521_point_t *out,
+                                        p521_point_t *const *coeffs,
+                                        size_t n_coeffs, uint32_t x_id);
 
 /**
  * Compute r = g_scalar * G + p_scalar * P (either scalar may be NULL).

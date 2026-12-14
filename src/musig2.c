@@ -314,7 +314,11 @@ static p521_status_t musig_nonce_gen_core(
         }
         st = p521_point_mul_gen(ctx, R[idx], &k[idx]);
         if (st != P521_OK) goto cleanup;
-        st = p521_point_to_compressed(ctx, pubnonce + (size_t)idx * P521_PUBKEY_SIZE, R[idx]);
+    }
+
+    {
+        uint8_t *pn_outs[2] = { pubnonce, pubnonce + P521_PUBKEY_SIZE };
+        st = p521_points_to_compressed_batch(ctx, pn_outs, R, 2U);
         if (st != P521_OK) goto cleanup;
     }
 
@@ -421,12 +425,22 @@ p521_status_t p521_musig_nonce_agg(p521_ctx_t *ctx,
         }
     }
 
-    for (size_t j = 0; j < 2; ++j) {
-        uint8_t *out = aggnonce + j * P521_PUBKEY_SIZE;
-        if (p521_point_is_infinity(ctx, acc[j])) {
-            memset(out, 0, P521_PUBKEY_SIZE);
-        } else {
-            st = p521_point_to_compressed(ctx, out, acc[j]);
+    {
+        uint8_t *batch_outs[2];
+        p521_point_t *batch_pts[2];
+        size_t n_batch = 0;
+        for (size_t j = 0; j < 2; ++j) {
+            uint8_t *out = aggnonce + j * P521_PUBKEY_SIZE;
+            if (p521_point_is_infinity(ctx, acc[j])) {
+                memset(out, 0, P521_PUBKEY_SIZE);
+            } else {
+                batch_outs[n_batch] = out;
+                batch_pts[n_batch] = acc[j];
+                ++n_batch;
+            }
+        }
+        if (n_batch > 0) {
+            st = p521_points_to_compressed_batch(ctx, batch_outs, batch_pts, n_batch);
             if (st != P521_OK) goto cleanup;
         }
     }
@@ -865,10 +879,9 @@ p521_status_t p521_musig_partial_sig_agg(p521_ctx_t *ctx,
     st = p521_scalar_add(ctx, &acc, &acc, &tmp);
     if (st != P521_OK) goto cleanup;
 
-    /* Verify final signature against session->Q_x and session->e before returning P521_OK */
-    if (p521_scalar_neg(ctx, &tmp, &e) != P521_OK ||
-        p521_point_mul_add(ctx, R_chk, &acc, &tmp, Q_even) != P521_OK ||
-        !p521_point_verify_xonly_even(ctx, R_chk, session->R_x)) {
+    /* Verify final signature against session->Q_x and session->e via Antipa Half-GCD */
+    if (p521_point_from_xonly(ctx, R_chk, session->R_x) != P521_OK ||
+        !p521_point_verify_schnorr_eq(ctx, &acc, &e, Q_even, R_chk)) {
         st = P521_ERR_VERIFY_FAILED;
         goto cleanup;
     }
