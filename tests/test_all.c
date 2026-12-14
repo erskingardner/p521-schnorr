@@ -351,6 +351,38 @@ static void test_keys_and_points(p521_ctx_t *ctx) {
     /* Direct Pippenger MSM tests for window sizes w = 6 (100 terms) and w = 7 (520 terms) */
     test_msm_window(ctx, 100);
     test_msm_window(ctx, 520);
+
+    /* Unreduced p + y Mersenne limb parity regression checks (small y = 3 and y = p - 5) */
+    {
+        uint8_t pt_y3[P521_PUBKEY_SIZE], pt_even_y[P521_PUBKEY_SIZE], out_comp[P521_PUBKEY_SIZE];
+        hex_to_bytes(pt_y3, sizeof(pt_y3),
+            "0300d0e33072977c55c20e3ce3b2b5c3c852c1a490cc94d4e72da69aeb16ac8d4a79"
+            "e7910bd77daca38fed81c58feba02abdc9c1b03cfa4f4b8ecc0492d4c39edb8593");
+        hex_to_bytes(pt_even_y, sizeof(pt_even_y),
+            "0201ffd8039dc64fe6497ece809915d331305b319b4c0e3e4082a802fac04a1b7fee"
+            "5817f10ac2d9aa339f4e38bd7400eadf0732f8849d50046864e77fd8040c523fe5");
+
+        p521_point_t *P_a = p521_point_new(ctx);
+        p521_point_t *P_b = p521_point_new(ctx);
+        p521_scalar_t one_sc;
+        CHECK(P_a && P_b);
+        CHECK(p521_scalar_from_u64(&one_sc, 1) == P521_OK);
+
+        CHECK(p521_point_from_compressed(ctx, P_a, pt_y3) == P521_OK);
+        CHECK(p521_point_mul(ctx, P_b, &one_sc, P_a) == P521_OK);
+        CHECK(p521_point_equal(ctx, P_a, P_b) == 1);
+        CHECK(p521_point_has_odd_y(ctx, P_b) == 1);
+        CHECK(p521_point_to_compressed(ctx, out_comp, P_b) == P521_OK);
+        CHECK(memcmp(out_comp, pt_y3, P521_PUBKEY_SIZE) == 0);
+
+        CHECK(p521_point_from_compressed(ctx, P_a, pt_even_y) == P521_OK);
+        CHECK(p521_point_has_odd_y(ctx, P_a) == 0);
+        CHECK(p521_point_to_compressed(ctx, out_comp, P_a) == P521_OK);
+        CHECK(memcmp(out_comp, pt_even_y, P521_PUBKEY_SIZE) == 0);
+
+        p521_point_free(P_a);
+        p521_point_free(P_b);
+    }
 }
 
 /* ============================================================================

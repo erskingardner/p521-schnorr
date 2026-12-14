@@ -800,12 +800,14 @@ p521_status_t p521_point_from_compressed(p521_ctx_t *ctx, p521_point_t *out,
         return P521_ERR_INVALID_POINT;
     }
 
+    fe521_freeze(&y);
     int want_odd = (in[0] == 0x03U) ? 1 : 0;
     if (fe521_is_zero_mask(&y) && want_odd) {
         return P521_ERR_INVALID_POINT;
     }
     if ((int)(y.d[0] & 1ULL) != want_odd) {
         fe521_neg(&y, &y);
+        fe521_freeze(&y);
     }
 
     out->pt.X = x;
@@ -823,6 +825,7 @@ p521_status_t p521_point_to_compressed(p521_ctx_t *ctx, uint8_t out[P521_PUBKEY_
     fe521_inv_ct(&zi, &p->pt.Z);
     fe521_mul(&x, &p->pt.X, &zi);
     fe521_mul(&y, &p->pt.Y, &zi);
+    fe521_freeze(&y);
 
     out[0] = (uint8_t)(0x02U | (uint8_t)(y.d[0] & 1ULL));
     fe521_to_bytes(out + 1, &x);
@@ -862,6 +865,7 @@ int p521_point_has_odd_y(p521_ctx_t *ctx, const p521_point_t *p) {
     fe521_t zi, y;
     fe521_inv_ct(&zi, &p->pt.Z);
     fe521_mul(&y, &p->pt.Y, &zi);
+    fe521_freeze(&y);
     int odd = (int)(y.d[0] & 1ULL);
     p521_backend_memzero(&zi, sizeof(zi));
     p521_backend_memzero(&y, sizeof(y));
