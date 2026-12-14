@@ -503,15 +503,191 @@ static void test_keys_and_points(p521_ctx_t *ctx) {
             CHECK(p521_point_msm(ctx, R1, &s_rand, 4U, short_s, short_p) == P521_OK);
             CHECK(p521_point_mul_gen(ctx, R2, &exp_short) == P521_OK);
             CHECK(p521_point_equal(ctx, R1, R2) == 1);
+
+            /*
+             * XYZZ affine shortcut regression: P=(1, y_even) and Q=(0, y_even) give
+             * P + Q with ZZ == 1, ZZZ == -1 (since x_Q - x_P = -1). Must not drop Y sign.
+             */
+            uint8_t x0[P521_XONLY_PUBKEY_SIZE], x1[P521_XONLY_PUBKEY_SIZE];
+            memset(x0, 0, sizeof(x0));
+            memset(x1, 0, sizeof(x1));
+            x1[P521_XONLY_PUBKEY_SIZE - 1] = 1U;
+            p521_point_t *P_x1 = p521_point_new(ctx);
+            p521_point_t *Q_x0 = p521_point_new(ctx);
+            CHECK(P_x1 && Q_x0);
+            CHECK(p521_point_from_xonly(ctx, P_x1, x1) == P521_OK);
+            CHECK(p521_point_from_xonly(ctx, Q_x0, x0) == P521_OK);
+            p521_scalar_t zz_s[161];
+            p521_point_t *zz_p[161];
+            memset(zz_s, 0, sizeof(zz_s));
+            CHECK(p521_scalar_from_u64(&zz_s[0], 2) == P521_OK);
+            CHECK(p521_scalar_from_u64(&zz_s[1], 2) == P521_OK);
+            zz_p[0] = P_x1;
+            zz_p[1] = Q_x0;
+            for (size_t i = 2; i < 161U; ++i) zz_p[i] = P_x1;
+            CHECK(p521_point_msm(ctx, R1, NULL, 161U, zz_s, zz_p) == P521_OK);
+            CHECK(p521_point_add(ctx, R2, P_x1, Q_x0) == P521_OK);
+            CHECK(p521_point_add(ctx, R2, R2, R2) == P521_OK);
+            CHECK(p521_point_is_infinity(ctx, R1) == 0);
+            CHECK(p521_point_equal(ctx, R1, R2) == 1);
+            p521_point_free(P_x1);
+            p521_point_free(Q_x0);
+
+            /* Pippenger w = 7 (400 full-width terms) and w = 8 (800 full-width terms) */
+            const size_t pip_sizes[2] = { 400U, 800U };
+            for (size_t pi = 0; pi < 2U; ++pi) {
+                size_t nt = pip_sizes[pi];
+                p521_scalar_t *ps = calloc(nt, sizeof(*ps));
+                p521_point_t **pp = calloc(nt, sizeof(*pp));
+                CHECK(ps && pp);
+                p521_scalar_t sum_s, cur_s, step_s;
+                CHECK(p521_scalar_from_u64(&sum_s, 0) == P521_OK);
+                CHECK(p521_scalar_from_u64(&step_s, 0x9E3779B97F4A7C15ULL) == P521_OK);
+                cur_s = nm2_sc; /* 521-bit full-width scalar */
+                for (size_t i = 0; i < nt; ++i) {
+                    /* Ensure top bit stays set (bit 520 = 1 -> eff_terms == nt) */
+                    CHECK(p521_scalar_sub(ctx, &cur_s, &cur_s, &step_s) == P521_OK);
+                    ps[i] = cur_s;
+                    if ((i & 1U) == 0U) {
+                        pp[i] = G_pt;
+                        CHECK(p521_scalar_add(ctx, &sum_s, &sum_s, &cur_s) == P521_OK);
+                    } else {
+                        pp[i] = neg_G;
+                        CHECK(p521_scalar_sub(ctx, &sum_s, &sum_s, &cur_s) == P521_OK);
+                    }
+                }
+                CHECK(p521_point_msm(ctx, R1, &s_rand, nt, ps, pp) == P521_OK);
+                CHECK(p521_scalar_add(ctx, &sum_s, &sum_s, &s_rand) == P521_OK);
+                CHECK(p521_point_mul_gen(ctx, R2, &sum_s) == P521_OK);
+                CHECK(p521_point_equal(ctx, R1, R2) == 1);
+                free(ps);
+                free(pp);
+            }
         }
 
-        /* CT Jacobian p521_point_mul edge cases: P=O, in-place aliasing r==p */
+        /* CT Jacobian p521_point_mul edge cases: P=O, r==p aliasing, and k = n - 18 (is_dbl branch) */
         CHECK(p521_point_mul(ctx, R1, &s_rand, inf_pt) == P521_OK);
         CHECK(p521_point_is_infinity(ctx, R1) == 1);
         CHECK(p521_point_copy(R1, G_pt) == P521_OK);
         CHECK(p521_point_mul(ctx, R1, &s_rand, R1) == P521_OK);
         CHECK(p521_point_mul_gen(ctx, R2, &s_rand) == P521_OK);
         CHECK(p521_point_equal(ctx, R1, R2) == 1);
+        {
+            p521_scalar_t sc_18, nm18;
+            CHECK(p521_scalar_from_u64(&sc_18, 18) == P521_OK);
+            CHECK(p521_scalar_neg(ctx, &nm18, &sc_18) == P521_OK);
+            /* Trigger is_dbl in pt521_jac_madd_ct (acc == -9*P, sel == -9*P) for P = G */
+            CHECK(p521_point_mul(ctx, R1, &nm18, G_pt) == P521_OK);
+            CHECK(p521_point_mul_gen(ctx, R2, &nm18) == P521_OK);
+            CHECK(p521_point_equal(ctx, R1, R2) == 1);
+            /* Same for a random projective point P with Z != 1 */
+            p521_point_t *P_proj = p521_point_new(ctx);
+            CHECK(P_proj != NULL);
+            CHECK(p521_point_mul_gen(ctx, P_proj, &s_rand) == P521_OK);
+            CHECK(p521_point_mul(ctx, R1, &nm18, P_proj) == P521_OK);
+            CHECK(p521_point_mul_add(ctx, R2, NULL, &nm18, P_proj) == P521_OK);
+            CHECK(p521_point_equal(ctx, R1, R2) == 1);
+            p521_point_free(P_proj);
+        }
+
+        /* Direct differential tests of Lehmer Jacobi (vs Euler) and Lehmer Half-GCD */
+        {
+            uint64_t a[9];
+            /* Edge cases: 0..64, p - 1..p - 8, 2^k, 2^k - 1, p - 2^k (hits steps == 0 fallback) */
+            for (uint64_t v = 0; v <= 64ULL; ++v) {
+                memset(a, 0, sizeof(a));
+                a[0] = v;
+                CHECK(p521_test_jacobi_p_vs_euler(a) == 1);
+                /* p - v */
+                for (int j = 0; j < 8; ++j) a[j] = ~0ULL;
+                a[8] = 0x1FFULL;
+                if (v > 0ULL) a[0] -= v;
+                CHECK(p521_test_jacobi_p_vs_euler(a) == 1);
+            }
+            for (unsigned int bit = 0; bit <= 520U; bit += 13U) {
+                memset(a, 0, sizeof(a));
+                a[bit / 64U] = 1ULL << (bit % 64U);
+                CHECK(p521_test_jacobi_p_vs_euler(a) == 1);
+                /* 2^bit - 1 */
+                for (unsigned int j = 0; j < bit / 64U; ++j) a[j] = ~0ULL;
+                if (bit % 64U == 0U) {
+                    a[bit / 64U] = 0ULL;
+                } else {
+                    a[bit / 64U] = (1ULL << (bit % 64U)) - 1ULL;
+                }
+                CHECK(p521_test_jacobi_p_vs_euler(a) == 1);
+                /* p - 2^bit */
+                for (int j = 0; j < 8; ++j) a[j] = ~0ULL;
+                a[8] = 0x1FFULL;
+                a[bit / 64U] ^= (1ULL << (bit % 64U));
+                CHECK(p521_test_jacobi_p_vs_euler(a) == 1);
+            }
+            /* Seeded pseudorandom 521-bit values (guaranteed < p) */
+            uint64_t prng = 0xD1B54A32D192ED03ULL;
+            for (int iter = 0; iter < 256; ++iter) {
+                for (int j = 0; j < 8; ++j) {
+                    prng = prng * 6364136223846793005ULL + 1442695040888963407ULL;
+                    a[j] = prng;
+                }
+                prng = prng * 6364136223846793005ULL + 1442695040888963407ULL;
+                a[8] = prng & 0x1FFULL;
+                if (a[8] == 0x1FFULL && a[0] == ~0ULL) a[0] ^= 1ULL;
+                CHECK(p521_test_jacobi_p_vs_euler(a) == 1);
+            }
+
+            /* Half-GCD: edge values, large-quotient ratios, and 256 seeded random scalars */
+            p521_scalar_t hg_cases[40];
+            size_t n_hg = 0;
+            hg_cases[n_hg++] = sc_one;
+            hg_cases[n_hg++] = sc_two;
+            hg_cases[n_hg++] = nm1_sc;
+            hg_cases[n_hg++] = nm2_sc;
+            hg_cases[n_hg++] = s_rand;
+            /* (n + 1) / 2 = inv(2) */
+            CHECK(p521_scalar_inv(ctx, &hg_cases[n_hg++], &sc_two) == P521_OK);
+            /* Powers 2^k and 2^k +/- 1 near 260 and across [1, 520] */
+            const unsigned int hg_bits[] = { 1, 2, 63, 64, 128, 255, 259, 260, 261, 262, 320, 448, 512, 520 };
+            for (size_t bi = 0; bi < sizeof(hg_bits) / sizeof(hg_bits[0]); ++bi) {
+                p521_scalar_t p2;
+                memset(&p2, 0, sizeof(p2));
+                p2.d[hg_bits[bi] / 64U] = 1ULL << (hg_bits[bi] % 64U);
+                hg_cases[n_hg++] = p2;
+                if (hg_bits[bi] == 260U || hg_bits[bi] == 261U) {
+                    CHECK(p521_scalar_sub(ctx, &hg_cases[n_hg++], &p2, &sc_one) == P521_OK);
+                    CHECK(p521_scalar_add(ctx, &hg_cases[n_hg++], &p2, &sc_one) == P521_OK);
+                }
+            }
+            for (size_t i = 0; i < n_hg + 256U; ++i) {
+                p521_scalar_t e_sc;
+                if (i < n_hg) {
+                    e_sc = hg_cases[i];
+                } else {
+                    for (int j = 0; j < 8; ++j) {
+                        prng = prng * 6364136223846793005ULL + 1442695040888963407ULL;
+                        e_sc.d[j] = prng;
+                    }
+                    prng = prng * 6364136223846793005ULL + 1442695040888963407ULL;
+                    e_sc.d[8] = prng & 0xFFULL; /* < 2^520 < n */
+                    if (p521_scalar_is_zero(&e_sc)) e_sc = sc_one;
+                }
+                uint64_t v0_w[5], v1_w[5];
+                int v0_neg = 0;
+                p521_test_half_gcd_n(v0_w, &v0_neg, v1_w, e_sc.d);
+                /* Bounds: 1 <= v0 < 2^261 (v0[4] < 32), 1 <= v1 < 2^260 (v1[4] < 16) */
+                CHECK(v0_w[4] < (1ULL << 5));
+                CHECK(v1_w[4] < (1ULL << 4));
+                p521_scalar_t v0_s, v1_s, prod_s;
+                memset(&v0_s, 0, sizeof(v0_s));
+                memset(&v1_s, 0, sizeof(v1_s));
+                memcpy(v0_s.d, v0_w, sizeof(v0_w));
+                memcpy(v1_s.d, v1_w, sizeof(v1_w));
+                CHECK(!p521_scalar_is_zero(&v0_s));
+                CHECK(!p521_scalar_is_zero(&v1_s));
+                CHECK(p521_scalar_mul(ctx, &prod_s, &v0_s, &e_sc) == P521_OK);
+                if (v0_neg) CHECK(p521_scalar_neg(ctx, &prod_s, &prod_s) == P521_OK);
+                CHECK(memcmp(prod_s.d, v1_s.d, sizeof(prod_s.d)) == 0);
+            }
+        }
 
         /* Jacobi pubkey validation parity with full point decompression */
         {

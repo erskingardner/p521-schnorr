@@ -27,7 +27,7 @@ LAZY_LIMITS = [MAX_LAZY_MAG * lim for lim in NORM_LIMITS]
 
 def function(source, name):
     bodies = re.findall(
-        rf"static (?:inline )?(?:void|int) {name}\([^)]*\) \{{\n(.*?)\n\}}",
+        rf"static (?:inline )?(?:void|int|int64_t) {name}\([^)]*\) \{{\n(.*?)\n\}}",
         source,
         re.S,
     )
@@ -211,17 +211,33 @@ def check_sqrt_and_safegcd(backend_src, sg_src, scalar_src):
     if not n_inv62 or (int(n_inv62[1], 16) * ref.N) % (1 << 62) != 1:
         raise ValueError("SG_N_INV62 is not N^(-1) mod 2^62")
 
-    # Verify Bernstein-Yang Theorem 11.2 divstep count:
+    # Verify Bernstein-Yang Theorem 11.2 divstep count & core step structure:
     # For d = 521 bits, required iterations <= floor((49*521 + 57) / 17) = 1505.
+    core_body = function(sg_src, "sg_divsteps_62_ct")
+    m_core = re.search(r"for \(int \w+ = 0; \w+ < (\d+); \+\+\w+\)", core_body)
+    if not m_core:
+        raise ValueError("Cannot find step loop in sg_divsteps_62_ct")
+    core_steps = int(m_core[1])
+    if core_steps != 62:
+        raise ValueError(f"sg_divsteps_62_ct runs {core_steps} steps, expected 62")
+    if "z = ((z ^ m) - m) - 1ULL;" not in core_body:
+        raise ValueError("sg_divsteps_62_ct missing Bernstein-Yang delta=1 zeta update")
+
     min_divsteps = (49 * 521 + 57) // 17
     for fn in ("sg_inv_p_ct", "sg_inv_n_ct"):
         body = function(sg_src, fn)
+        if "int64_t zeta = -1;" not in body:
+            raise ValueError(f"{fn} does not initialize zeta = -1 (delta = 1)")
         m = re.search(r"for \(int \w+ = 0; \w+ < (\d+); \+\+\w+\)", body)
         if not m:
             raise ValueError(f"Cannot find fixed batch loop in {fn}")
+        if "zeta = sg_divsteps_62_ct(zeta," not in body:
+            raise ValueError(f"{fn} does not invoke sg_divsteps_62_ct")
         batches = int(m[1])
-        if batches * 62 <= min_divsteps:
-            raise ValueError(f"{fn} runs {batches * 62} divsteps <= required {min_divsteps}")
+        if batches * core_steps <= min_divsteps:
+            raise ValueError(
+                f"{fn} runs {batches * core_steps} divsteps <= required {min_divsteps}"
+            )
 
 
 if __name__ == "__main__":

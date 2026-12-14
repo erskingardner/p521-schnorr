@@ -7,7 +7,6 @@ Also tracks static limb-magnitude upper bounds through lazy-reduced field helper
 and verifies every precomputed affine point in src/p521_tables.h against ref_p521_schnorr.
 """
 from collections import defaultdict
-import hashlib
 from pathlib import Path
 import re
 import sys
@@ -224,21 +223,51 @@ def evaluate(source, func_name, first, second=None, allow_guards=False,
 
 
 def evaluate_jac_madd_ct(source, p_jac, q_aff):
-    """Verify the straight-line incomplete mixed-add path and lazy bounds in pt521_jac_madd_ct."""
+    """Verify the mixed-add path, lazy bounds, and exact mask/cmov selection in pt521_jac_madd_ct."""
     lines = [line.strip() for line in function(source, "pt521_jac_madd_ct").splitlines()
              if line.strip()]
     if not re.fullmatch(r"fe521_t [\w, ]+;", lines[0]):
         raise ValueError("Unexpected declarations in pt521_jac_madd_ct")
-    # Collect the fe521_* operations before pt521_jac_dbl(&dbl_res, p1);
+    expected_masks = [
+        "uint64_t z1_zero = fe521_is_zero_mask(&p1->Z);",
+        "uint64_t h_zero  = fe521_is_zero_mask(&H);",
+        "uint64_t r_zero  = fe521_is_zero_mask(&r_raw);",
+    ]
+    seen_masks = []
     field_lines = []
-    for line in lines[2:]:
+    dbl_idx = None
+    for idx in range(2, len(lines)):
+        line = lines[idx]
         if line == "pt521_jac_dbl(&dbl_res, p1);":
+            dbl_idx = idx
             break
-        if re.fullmatch(r"uint64_t \w+\s*=\s*fe521_is_zero_mask\(&[\w>-]+\);", line):
+        if line.startswith("uint64_t "):
+            seen_masks.append(line)
             continue
         field_lines.append(line)
-    else:
+    if dbl_idx is None:
         raise ValueError("Missing pt521_jac_dbl in pt521_jac_madd_ct")
+    if seen_masks != expected_masks:
+        raise ValueError(f"Unexpected mask computations in pt521_jac_madd_ct: {seen_masks}")
+
+    expected_select = [
+        "pt521_jac_dbl(&dbl_res, p1);",
+        "pt521_jac_set_inf(&inf_jac);",
+        "p2_jac.X = p2->X;",
+        "p2_jac.Y = p2->Y;",
+        "p2_jac.Z = FE521_ONE;",
+        "uint64_t is_dbl = ~z1_zero & h_zero & r_zero;",
+        "uint64_t is_inf = ~z1_zero & h_zero & ~r_zero;",
+        "pt521_cmov_jac_ct(&add_res, &dbl_res, is_dbl);",
+        "pt521_cmov_jac_ct(&add_res, &inf_jac, is_inf);",
+        "pt521_cmov_jac_ct(&add_res, &p2_jac, z1_zero);",
+        "*r = add_res;",
+    ]
+    tail_non_memzero = [
+        line for line in lines[dbl_idx:] if not line.startswith("p521_backend_memzero(")
+    ]
+    if tail_non_memzero != expected_select:
+        raise ValueError(f"Unexpected special-case selection in pt521_jac_madd_ct: {tail_non_memzero}")
 
     env, mag = _init_env({
         "p1->X": p_jac[0], "p1->Y": p_jac[1], "p1->Z": p_jac[2],
@@ -346,21 +375,33 @@ def check_tables():
         raise ValueError("P521_G_COMB_TOP mismatch")
 
     offset = _parse_table_points(text, "P521_COMB_OFFSET")
-    neg_final = _parse_table_points(text, "P521_COMB_NEG_FINAL")
-    if len(offset) != 1 or len(neg_final) != 1:
-        raise ValueError("Expected single offset and neg_final points")
-    # Re-derive nothing-up-my-sleeve comb offset B = lift_x(SHAKE256("P521/comb/offset" || be32(0)))
-    xof = hashlib.shake_256(b"P521/comb/offset" + (0).to_bytes(4, "big")).digest(66)
-    x_int = int.from_bytes(xof, "big") & ((1 << 521) - 1)
-    expected_b = ref.lift_x(ref.int_to_bytes66(x_int))
-    if offset[0] != expected_b:
-        raise ValueError("P521_COMB_OFFSET does not match SHAKE256 derivation")
-    b_scaled = expected_b
-    for _ in range(15):
-        b_scaled = ref.point_add(b_scaled, b_scaled)
-    expected_neg_final = (b_scaled[0], (-b_scaled[1]) % ref.P)
-    if neg_final[0] != expected_neg_final:
-        raise ValueError("P521_COMB_NEG_FINAL does not equal -(2^15 * B)")
+    comb_final = _parse_table_points(text, "P521_COMB_FINAL")
+    if len(offset) != 1 or len(comb_final) != 3:
+        raise ValueError("Expected single P521_COMB_OFFSET and 3-entry P521_COMB_FINAL")
+    # Unconditional exception-free comb offset C = 33 * 2^500:
+    # Prove that across all 4 passes x 26 teeth (d in [-15, 16]), every accumulator
+    # scalar A satisfies 0 < A - |T| <= A + |T| < n (even for dummy d == 0 adds).
+    comb_offset_scalar = 33 * (1 << 500)
+    min_s, max_s = comb_offset_scalar, comb_offset_scalar
+    for s_pass in (3, 2, 1, 0):
+        if s_pass < 3:
+            min_s *= 32
+            max_s *= 32
+        for j in range(26):
+            tooth_max = 16 * (1 << (20 * j))
+            if min_s - tooth_max <= 0 or max_s + tooth_max >= ref.N:
+                raise ValueError(f"Comb offset interval proof failed at s={s_pass}, j={j}")
+            min_s += -15 * (1 << (20 * j))
+            max_s += 16 * (1 << (20 * j))
+    if min_s <= 0 or max_s >= ref.N:
+        raise ValueError("Final comb accumulator interval does not exclude infinity")
+
+    if offset[0] != ref.point_mul(comb_offset_scalar, ref.G):
+        raise ValueError("P521_COMB_OFFSET does not equal (33 * 2^500) * G")
+    for top_d in range(3):
+        final_scalar = (top_d * (1 << 520) - (comb_offset_scalar << 15)) % ref.N
+        if final_scalar == 0 or comb_final[top_d] != ref.point_mul(final_scalar, ref.G):
+            raise ValueError(f"P521_COMB_FINAL[{top_d}] mismatch")
 
     wnaf = _parse_table_points(text, "P521_G_WNAF")
     wnaf_hi = _parse_table_points(text, "P521_G_WNAF_HI")
@@ -468,7 +509,10 @@ def check(source):
                     evaluate(source, "pt521_jac_add", p_jac, q_jac, allow_guards=True),
                     v - y, u - x, u)
 
-    # 4. Extended Jacobian (XYZZ) doubling, mixed addition, and general addition
+    # 4. Extended Jacobian (XYZZ) doubling, mixed addition, general addition, and affine predicate
+    xyzz_aff_body = function(source, "pt521_xyzz_is_affine")
+    if "return fe521_is_literal_one(&p->ZZ) && fe521_is_literal_one(&p->ZZZ);" not in xyzz_aff_body:
+        raise ValueError("pt521_xyzz_is_affine must check both ZZ == 1 and ZZZ == 1")
     p_xyzz = (r * r * x, r * r * r * y, r * r, r * r * r)
     q_xyzz = (s * s * u, s * s * s * v, s * s, s * s * s)
     xyzz_coords = ("X", "Y", "ZZ", "ZZZ")
@@ -502,4 +546,4 @@ def check(source):
 if __name__ == "__main__":
     check(SOURCE.read_text())
     check_tables()
-    print("Verified RCB, Jacobian (dbl/madd/madd_incomplete/madd_ct/add), XYZZ (dbl/madd/add), Co-Z (DBLU/ZADDU), lazy bounds, and all 548 .rodata table points.")
+    print("Verified RCB, Jacobian (dbl/madd/madd_incomplete/madd_ct/add), XYZZ (dbl/madd/add/is_affine), Co-Z (DBLU/ZADDU), comb offset invariant, lazy bounds, and all 550 .rodata table points.")

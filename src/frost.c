@@ -1664,7 +1664,8 @@ p521_status_t p521_frost_aggregate(p521_ctx_t *ctx,
             if (i == 0) {
                 p521_scalar_from_u64(&w_i, 1);
             } else {
-                p521_scalar_from_wide_bytes(ctx, &w_i, w_stream + (i - 1U) * 32U, 32U);
+                st = p521_scalar_from_wide_bytes(ctx, &w_i, w_stream + (i - 1U) * 32U, 32U);
+                if (st != P521_OK) goto cleanup;
                 if (p521_scalar_is_zero(&w_i)) p521_scalar_from_u64(&w_i, 1);
             }
 
@@ -1695,7 +1696,8 @@ p521_status_t p521_frost_aggregate(p521_ctx_t *ctx,
     if (pub_shares) {
         /* Fold final aggregate equation (-w_agg * z_acc)*G + (w_agg * g_R)*R + (w_agg * g * c)*Y == O */
         p521_scalar_t w_agg, tmp, w_r;
-        p521_scalar_from_wide_bytes(ctx, &w_agg, w_stream + (n_shares - 1U) * 32U, 32U);
+        st = p521_scalar_from_wide_bytes(ctx, &w_agg, w_stream + (n_shares - 1U) * 32U, 32U);
+        if (st != P521_OK) goto cleanup;
         if (p521_scalar_is_zero(&w_agg)) p521_scalar_from_u64(&w_agg, 1);
 
         p521_scalar_mul(ctx, &tmp, &w_agg, &z_acc);

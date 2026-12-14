@@ -336,6 +336,12 @@ static int64_t sg_divsteps_62_ct(int64_t zeta, uint64_t f0, uint64_t g0, sg_tran
 }
 
 #if defined(P521_SAFEGCD_NEED_P)
+/*
+ * Variable-time 62-step Brent-Kung / Pornin plus-minus transition batch:
+ * picks g +/- f == 0 (mod 4) to clear >= 2 trailing bits per reduction while
+ * keeping |u| + |v| <= 2^62 and |q| + |r| <= 2^62 so update_de/update_fg stay
+ * within identical signed 62-bit limb bounds. Used on public inputs only.
+ */
 static int64_t sg_divsteps_62_var(int64_t eta, uint64_t f, uint64_t g, sg_trans2x2_t *t) {
     uint64_t u = 1ULL, v = 0ULL, q = 0ULL, r = 1ULL;
     int i = 62;
@@ -576,16 +582,19 @@ static void sg_inv_p_var(sg_s62_t *x) {
     }
 
     int64_t eta = -1;
-    for (;;) {
+    /* Defensive cap (521-bit plus-minus finishes in <= ~18 batches); fallback to CT if hit. */
+    for (int batch = 0; batch < 40; ++batch) {
         sg_trans2x2_t t;
         eta = sg_divsteps_62_var(eta, (uint64_t)f.v[0], (uint64_t)g.v[0], &t);
         sg_update_de_62_p(&d, &e, &t);
         sg_update_fg_62(&f, &g, &t);
-        if (sg_s62_is_zero_var(&g)) break;
+        if (sg_s62_is_zero_var(&g)) {
+            sg_normalize_62_ct(&d, sg_sign_mask_i64(f.v[8]), SG_P62);
+            *x = d;
+            return;
+        }
     }
-
-    sg_normalize_62_ct(&d, sg_sign_mask_i64(f.v[8]), SG_P62);
-    *x = d;
+    sg_inv_p_ct(x);
 }
 
 /* ============================================================================
@@ -614,7 +623,7 @@ static uint64_t sg_extract_top63(const uint64_t *a, int nlimbs, int shift) {
     return v;
 }
 
-/* dst = a * x - b * y (exact non-negative result; a, b < 2^31) */
+/* dst = a * x - b * y (exact non-negative result; a, b <= 2^62 so products < 2^126) */
 static void sg_lincomb_sub(uint64_t *dst,
                            uint64_t a, const uint64_t *x,
                            uint64_t b, const uint64_t *y,

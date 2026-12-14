@@ -203,6 +203,10 @@ p521_status_t      p521_tagged_final_scalar(p521_ctx_t *ctx, p521_tagged_ctx_t *
 /* Fail one point allocation in the calling thread. Zero cancels the request. */
 void p521_test_fail_nth_point_alloc(size_t n);
 
+/* Direct differential test hooks for Lehmer Jacobi and Half-GCD (test builds only). */
+int  p521_test_jacobi_p_vs_euler(const uint64_t a[9]);
+void p521_test_half_gcd_n(uint64_t v0[5], int *v0_neg, uint64_t v1[5], const uint64_t e[9]);
+
 /* --- Internal Deterministic Helpers for KAT Vector Verification (Test Builds Only) --- */
 p521_status_t      p521_musig_nonce_gen_internal_det(
                        p521_ctx_t *ctx,
