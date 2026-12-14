@@ -16,6 +16,30 @@ jobs:
       - uses: actions/checkout@v4
       - name: Run pure-Python reference self-check & verify C test vectors match
         run: python3 scripts/ref_p521_schnorr.py --verify-c-tests
+      - name: Check field and projective formulas
+        run: |
+          python3 verification/check_field.py
+          python3 verification/check_points.py
+
+  formal:
+    name: Scalar reduction proof and FROST model
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch and verify Lean and TLC
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 -o lean.tar.zst https://github.com/leanprover/lean4/releases/download/v4.36.0/lean-4.36.0-linux.tar.zst
+          curl -fsSL --retry 3 -o tla2tools.jar https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+          echo '2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb  lean.tar.zst' | sha256sum -c -
+          echo '936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  tla2tools.jar' | sha256sum -c -
+          tar --zstd -xf lean.tar.zst
+          echo "$RUNNER_TEMP/lean-4.36.0-linux/bin" >> "$GITHUB_PATH"
+      - name: Check Lean theorem, TLC invariants and negative control
+        env:
+          TLA2TOOLS_JAR: ${{ runner.temp }}/tla2tools.jar
+        run: ./verification/check_formal.sh
 
   linux:
     name: Linux (${{ matrix.name }})
@@ -63,6 +87,12 @@ jobs:
         run: cmake -S . -B build ${{ matrix.cmake_args }}
       - name: Build
         run: cmake --build build -j
+      - name: Check installed ABI and FROST interoperability
+        if: matrix.name == 'gcc-release'
+        env:
+          CC: gcc
+          CFLAGS: -Werror
+        run: python3 -B verification/check_release.py
       - name: Test
         env:
           ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1:halt_on_error=1
@@ -111,3 +141,7 @@ jobs:
           cmake --build build -j
       - name: Test
         run: ctest --test-dir build --output-on-failure
+      - name: Check installed ABI and FROST interoperability
+        run: |
+          OPENSSL_PREFIX="$(brew --prefix openssl@3)"
+          PKG_CONFIG_PATH="${OPENSSL_PREFIX}/lib/pkgconfig" python3 -B verification/check_release.py

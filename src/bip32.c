@@ -156,12 +156,8 @@ p521_status_t p521_bip32_derive_xpub(p521_ctx_t *ctx,
     p521_tagged_ctx_t *h = NULL;
     p521_scalar_t tweak;
     memset(&tweak, 0, sizeof(tweak));
-    p521_status_t st = P521_ERR_BACKEND;
-
-    if (p521_pubkey_verify(ctx, parent->pubkey) != P521_OK) {
-        st = P521_ERR_INVALID_POINT;
-        goto cleanup;
-    }
+    p521_status_t st = p521_pubkey_verify(ctx, parent->pubkey);
+    if (st != P521_OK) goto cleanup;
 
     h = p521_tagged_new("P521/BIP32/child");
     if (!h) { st = P521_ERR_ALLOC; goto cleanup; }

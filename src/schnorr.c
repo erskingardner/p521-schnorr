@@ -156,25 +156,34 @@ p521_status_t p521_keypair_sec(p521_ctx_t *ctx,
  * BIP340-Style Schnorr Signatures
  * ============================================================================ */
 
-p521_status_t p521_schnorr_sign_keypair(p521_ctx_t *ctx,
-                                        uint8_t sig[P521_SIG_SIZE],
-                                        const uint8_t *msg, size_t msg_len,
-                                        const p521_keypair_t *keypair,
-                                        const uint8_t aux_rand[P521_AUX_RAND_SIZE]) {
-    if (!ctx || !sig || (!msg && msg_len > 0) || !keypair) {
+static p521_status_t schnorr_sign_core(p521_ctx_t *ctx,
+                                       uint8_t sig[P521_SIG_SIZE],
+                                       const uint8_t *msg, size_t msg_len,
+                                       const uint8_t seckey[P521_SCALAR_SIZE],
+                                       const uint8_t *cached_pk,
+                                       const uint8_t aux_rand[P521_AUX_RAND_SIZE],
+                                       int verify) {
+    if (!ctx || !sig || (!msg && msg_len > 0) || !seckey) {
         return P521_ERR_INVALID_ARG;
     }
-    if (p521_pubkey_verify(ctx, keypair->pubkey) != P521_OK) {
-        return P521_ERR_INVALID_KEY;
-    }
 
-    p521_status_t st = P521_ERR_BACKEND;
+    uint8_t derived_pk[P521_PUBKEY_SIZE];
+    p521_status_t st;
+    if (cached_pk) {
+        st = p521_pubkey_verify(ctx, cached_pk);
+        if (st == P521_ERR_INVALID_POINT) return P521_ERR_INVALID_KEY;
+    } else {
+        st = p521_pubkey_create(ctx, derived_pk, seckey);
+    }
+    if (st != P521_OK) return st;
+
     uint8_t aux_buf[P521_AUX_RAND_SIZE];
     uint8_t aux_hash[P521_SCALAR_SIZE];
     uint8_t d_bytes[P521_SCALAR_SIZE];
     uint8_t t[P521_SCALAR_SIZE];
-    const uint8_t *pk_x = keypair->pubkey + 1;
-    uint8_t r_x[P521_XONLY_PUBKEY_SIZE];
+    const uint8_t *pk = cached_pk ? cached_pk : derived_pk;
+    const uint8_t *pk_x = pk + 1;
+    uint8_t candidate[P521_SIG_SIZE];
 
     p521_scalar_t d, k, e, s;
     memset(&d, 0, sizeof(d));
@@ -189,12 +198,12 @@ p521_status_t p521_schnorr_sign_keypair(p521_ctx_t *ctx,
         goto cleanup;
     }
 
-    st = p521_scalar_from_bytes(ctx, &d, keypair->seckey);
+    st = p521_scalar_from_bytes(ctx, &d, seckey);
     if (st != P521_OK || p521_scalar_is_zero(&d)) {
         st = P521_ERR_INVALID_KEY;
         goto cleanup;
     }
-    if (keypair->pubkey[0] == 0x03U) {
+    if (pk[0] == 0x03U) {
         st = p521_scalar_neg(ctx, &d, &d);
         if (st != P521_OK) goto cleanup;
     }
@@ -234,7 +243,7 @@ p521_status_t p521_schnorr_sign_keypair(p521_ctx_t *ctx,
     st = p521_point_mul_gen(ctx, R, &k);
     if (st != P521_OK) goto cleanup;
     int r_odd = 0;
-    st = p521_point_to_xonly(ctx, r_x, &r_odd, R);
+    st = p521_point_to_xonly(ctx, candidate, &r_odd, R);
     if (st != P521_OK) goto cleanup;
     if (r_odd) {
         st = p521_scalar_neg(ctx, &k, &k);
@@ -243,7 +252,7 @@ p521_status_t p521_schnorr_sign_keypair(p521_ctx_t *ctx,
 
     h = p521_tagged_new("P521/BIP340/challenge");
     if (!h) { st = P521_ERR_ALLOC; goto cleanup; }
-    if ((st = p521_tagged_update(h, r_x, sizeof(r_x))) != P521_OK ||
+    if ((st = p521_tagged_update(h, candidate, P521_XONLY_PUBKEY_SIZE)) != P521_OK ||
         (st = p521_tagged_update(h, pk_x, P521_XONLY_PUBKEY_SIZE)) != P521_OK ||
         (st = p521_tagged_update(h, msg, msg_len)) != P521_OK ||
         (st = p521_tagged_final_scalar(ctx, h, &e)) != P521_OK) {
@@ -257,26 +266,25 @@ p521_status_t p521_schnorr_sign_keypair(p521_ctx_t *ctx,
     st = p521_scalar_add(ctx, &s, &k, &s);
     if (st != P521_OK) goto cleanup;
 
-    memcpy(sig, r_x, P521_XONLY_PUBKEY_SIZE);
-    st = p521_scalar_to_bytes(ctx, sig + P521_XONLY_PUBKEY_SIZE, &s);
+    st = p521_scalar_to_bytes(ctx, candidate + P521_XONLY_PUBKEY_SIZE, &s);
     if (st != P521_OK) goto cleanup;
 
-    /*
-     * BIP340 fault & keypair-mismatch countermeasure: verify the produced
-     * signature against pk_x before returning. Prevents differential fault
-     * key recovery on deterministic nonces and rejects inconsistent keypairs.
-     */
-    if (p521_schnorr_verify(ctx, sig, msg, msg_len, pk_x) != P521_OK) {
-        uint8_t expected_pk[P521_PUBKEY_SIZE];
-        if (p521_pubkey_create(ctx, expected_pk, keypair->seckey) != P521_OK ||
-            p521_backend_ct_memcmp(expected_pk, keypair->pubkey, P521_PUBKEY_SIZE) != 0) {
-            st = P521_ERR_INVALID_KEY;
-        } else {
-            st = P521_ERR_VERIFY_FAILED;
+    if (verify) {
+        st = p521_schnorr_verify(ctx, candidate, msg, msg_len, pk_x);
+        if (st == P521_ERR_VERIFY_FAILED && cached_pk) {
+            /* Distinguish an inconsistent keypair from a failed signature check. */
+            st = p521_pubkey_create(ctx, derived_pk, seckey);
+            if (st != P521_OK) goto cleanup;
+            st = p521_backend_ct_memcmp(derived_pk, cached_pk, P521_PUBKEY_SIZE) == 0
+                     ? P521_ERR_VERIFY_FAILED : P521_ERR_INVALID_KEY;
         }
+        if (st != P521_OK) goto cleanup;
     }
+    /* Finish reading msg before writing sig, including when the buffers overlap. */
+    memcpy(sig, candidate, sizeof(candidate));
 
 cleanup:
+    p521_backend_memzero(candidate, sizeof(candidate));
     if (st != P521_OK) {
         p521_backend_memzero(sig, P521_SIG_SIZE);
     }
@@ -298,15 +306,33 @@ p521_status_t p521_schnorr_sign(p521_ctx_t *ctx,
                                 const uint8_t *msg, size_t msg_len,
                                 const uint8_t seckey[P521_SCALAR_SIZE],
                                 const uint8_t aux_rand[P521_AUX_RAND_SIZE]) {
-    if (!ctx || !sig || (!msg && msg_len > 0) || !seckey) {
-        return P521_ERR_INVALID_ARG;
-    }
-    p521_keypair_t kp;
-    p521_status_t st = p521_keypair_create(ctx, &kp, seckey);
-    if (st != P521_OK) return st;
-    st = p521_schnorr_sign_keypair(ctx, sig, msg, msg_len, &kp, aux_rand);
-    p521_backend_memzero(&kp, sizeof(kp));
-    return st;
+    return schnorr_sign_core(ctx, sig, msg, msg_len, seckey, NULL, aux_rand, 0);
+}
+
+p521_status_t p521_schnorr_sign_and_verify(p521_ctx_t *ctx,
+                                           uint8_t sig[P521_SIG_SIZE],
+                                           const uint8_t *msg, size_t msg_len,
+                                           const uint8_t seckey[P521_SCALAR_SIZE],
+                                           const uint8_t aux_rand[P521_AUX_RAND_SIZE]) {
+    return schnorr_sign_core(ctx, sig, msg, msg_len, seckey, NULL, aux_rand, 1);
+}
+
+p521_status_t p521_schnorr_sign_keypair(p521_ctx_t *ctx,
+                                        uint8_t sig[P521_SIG_SIZE],
+                                        const uint8_t *msg, size_t msg_len,
+                                        const p521_keypair_t *keypair,
+                                        const uint8_t aux_rand[P521_AUX_RAND_SIZE]) {
+    if (!keypair) return P521_ERR_INVALID_ARG;
+    return schnorr_sign_core(ctx, sig, msg, msg_len, keypair->seckey, keypair->pubkey, aux_rand, 0);
+}
+
+p521_status_t p521_schnorr_sign_keypair_and_verify(p521_ctx_t *ctx,
+                                                   uint8_t sig[P521_SIG_SIZE],
+                                                   const uint8_t *msg, size_t msg_len,
+                                                   const p521_keypair_t *keypair,
+                                                   const uint8_t aux_rand[P521_AUX_RAND_SIZE]) {
+    if (!keypair) return P521_ERR_INVALID_ARG;
+    return schnorr_sign_core(ctx, sig, msg, msg_len, keypair->seckey, keypair->pubkey, aux_rand, 1);
 }
 
 p521_status_t p521_schnorr_verify(p521_ctx_t *ctx,

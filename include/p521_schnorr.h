@@ -4,6 +4,67 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#define P521_SCHNORR_VERSION "0.2.0"
+#define P521_SCHNORR_ABI_VERSION 2
+
+/* Keep C source names stable. ABI-incompatible objects must fail to link,
+ * even when a caller only uses one entry point from the static archive. */
+#define P521_ABI_SYMBOL_(name, abi) p521_##name##_abi##abi
+#define P521_ABI_SYMBOL(name, abi) P521_ABI_SYMBOL_(name, abi)
+#define P521_API(name) P521_ABI_SYMBOL(name, P521_SCHNORR_ABI_VERSION)
+#define p521_ctx_create                           P521_API(ctx_create)
+#define p521_ctx_destroy                          P521_API(ctx_destroy)
+#define p521_memzero                              P521_API(memzero)
+#define p521_seckey_generate                      P521_API(seckey_generate)
+#define p521_seckey_verify                        P521_API(seckey_verify)
+#define p521_pubkey_create                        P521_API(pubkey_create)
+#define p521_xonly_pubkey_create                  P521_API(xonly_pubkey_create)
+#define p521_xonly_pubkey_from_pubkey             P521_API(xonly_pubkey_from_pubkey)
+#define p521_pubkey_verify                        P521_API(pubkey_verify)
+#define p521_xonly_pubkey_verify                  P521_API(xonly_pubkey_verify)
+#define p521_keypair_create                       P521_API(keypair_create)
+#define p521_keypair_pub                          P521_API(keypair_pub)
+#define p521_keypair_xonly_pub                    P521_API(keypair_xonly_pub)
+#define p521_keypair_sec                          P521_API(keypair_sec)
+#define p521_tagged_hash                          P521_API(tagged_hash)
+#define p521_schnorr_sign                         P521_API(schnorr_sign)
+#define p521_schnorr_sign_and_verify              P521_API(schnorr_sign_and_verify)
+#define p521_schnorr_sign_keypair                 P521_API(schnorr_sign_keypair)
+#define p521_schnorr_sign_keypair_and_verify      P521_API(schnorr_sign_keypair_and_verify)
+#define p521_schnorr_verify                       P521_API(schnorr_verify)
+#define p521_schnorr_batch_verify                 P521_API(schnorr_batch_verify)
+#define p521_seckey_tweak_add                     P521_API(seckey_tweak_add)
+#define p521_pubkey_tweak_add                     P521_API(pubkey_tweak_add)
+#define p521_xonly_seckey_tweak_add               P521_API(xonly_seckey_tweak_add)
+#define p521_xonly_pubkey_tweak_add               P521_API(xonly_pubkey_tweak_add)
+#define p521_keypair_xonly_tweak_add              P521_API(keypair_xonly_tweak_add)
+#define p521_musig_keyagg                         P521_API(musig_keyagg)
+#define p521_musig_keyagg_tweak                   P521_API(musig_keyagg_tweak)
+#define p521_musig_nonce_gen                      P521_API(musig_nonce_gen)
+#define p521_musig_nonce_agg                      P521_API(musig_nonce_agg)
+#define p521_musig_nonce_process                  P521_API(musig_nonce_process)
+#define p521_musig_partial_sign                   P521_API(musig_partial_sign)
+#define p521_musig_partial_sign_and_verify        P521_API(musig_partial_sign_and_verify)
+#define p521_musig_partial_sig_verify             P521_API(musig_partial_sig_verify)
+#define p521_musig_partial_sig_agg                P521_API(musig_partial_sig_agg)
+#define p521_frost_keygen_dealer                  P521_API(frost_keygen_dealer)
+#define p521_frost_dkg_round1                     P521_API(frost_dkg_round1)
+#define p521_frost_dkg_secret_free                P521_API(frost_dkg_secret_free)
+#define p521_frost_dkg_r1_pkg_free                P521_API(frost_dkg_r1_pkg_free)
+#define p521_frost_dkg_round2                     P521_API(frost_dkg_round2)
+#define p521_frost_dkg_finalize                   P521_API(frost_dkg_finalize)
+#define p521_frost_check_roster                   P521_API(frost_check_roster)
+#define p521_frost_nonce_gen                      P521_API(frost_nonce_gen)
+#define p521_frost_sign_share                     P521_API(frost_sign_share)
+#define p521_frost_sign_share_and_verify          P521_API(frost_sign_share_and_verify)
+#define p521_frost_verify_share                   P521_API(frost_verify_share)
+#define p521_frost_aggregate                      P521_API(frost_aggregate)
+#define p521_bip32_master_from_seed               P521_API(bip32_master_from_seed)
+#define p521_bip32_xpub_from_xprv                 P521_API(bip32_xpub_from_xprv)
+#define p521_bip32_derive_xprv                    P521_API(bip32_derive_xprv)
+#define p521_bip32_derive_xpub                    P521_API(bip32_derive_xpub)
+#define p521_bip32_derive_path                    P521_API(bip32_derive_path)
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -27,6 +88,7 @@ extern "C" {
 #define P521_BIP32_HARDENED_BIT   0x80000000U
 
 #define P521_FROST_MAX_PARTICIPANTS 65535U /* Upper bound on FROST group size */
+#define P521_FROST_PROFILE_ID 2U           /* P-521 FROST transcript, encoded as be32 */
 
 /* ============================================================================
  * Error Codes
@@ -44,7 +106,9 @@ typedef enum {
     P521_ERR_BACKEND = -8,
     P521_ERR_INVALID_PATH = -9,
     P521_ERR_DUPLICATE_ID = -10,
-    P521_ERR_THRESHOLD = -11
+    P521_ERR_THRESHOLD = -11,
+    P521_ERR_PROFILE_MISMATCH = -12,
+    P521_ERR_ROSTER_MISMATCH = -13
 } p521_status_t;
 
 /* ============================================================================
@@ -144,7 +208,8 @@ p521_status_t p521_tagged_hash(const char *tag,
  * ============================================================================ */
 
 /**
- * Sign an arbitrary-length message with BIP340-style P-521 Schnorr.
+ * Sign an arbitrary-length message without verifying the result. All Schnorr
+ * signers accept NULL msg for length zero and allow sig to overlap msg.
  * If aux_rand is NULL, 64 bytes of fresh CSPRNG randomness are generated.
  */
 p521_status_t p521_schnorr_sign(p521_ctx_t *ctx,
@@ -154,14 +219,31 @@ p521_status_t p521_schnorr_sign(p521_ctx_t *ctx,
                                 const uint8_t aux_rand[P521_AUX_RAND_SIZE]);
 
 /**
- * Sign an arbitrary-length message using a precomputed keypair (~1.8x faster than
- * p521_schnorr_sign by avoiding recomputing seckey * G on each signature).
+ * Sign and verify against the derived x-only key before returning the signature.
+ * A failed self-check clears sig and returns an error.
+ */
+p521_status_t p521_schnorr_sign_and_verify(p521_ctx_t *ctx,
+                                           uint8_t sig[P521_SIG_SIZE],
+                                           const uint8_t *msg, size_t msg_len,
+                                           const uint8_t seckey[P521_SCALAR_SIZE],
+                                           const uint8_t aux_rand[P521_AUX_RAND_SIZE]);
+
+/**
+ * Sign with a trusted, intact keypair without verifying the result. Checks
+ * key encodings but assumes the cached public key corresponds to the secret.
  */
 p521_status_t p521_schnorr_sign_keypair(p521_ctx_t *ctx,
                                         uint8_t sig[P521_SIG_SIZE],
                                         const uint8_t *msg, size_t msg_len,
                                         const p521_keypair_t *keypair,
                                         const uint8_t aux_rand[P521_AUX_RAND_SIZE]);
+
+/** Sign and verify against the cached x-only key. A failed self-check clears sig. */
+p521_status_t p521_schnorr_sign_keypair_and_verify(p521_ctx_t *ctx,
+                                                   uint8_t sig[P521_SIG_SIZE],
+                                                   const uint8_t *msg, size_t msg_len,
+                                                   const p521_keypair_t *keypair,
+                                                   const uint8_t aux_rand[P521_AUX_RAND_SIZE]);
 
 /** Verify a 132-byte Schnorr signature against a 66-byte x-only public key. */
 p521_status_t p521_schnorr_verify(p521_ctx_t *ctx,
@@ -171,7 +253,8 @@ p521_status_t p521_schnorr_verify(p521_ctx_t *ctx,
 
 /**
  * Batch-verify `count` Schnorr signatures using random linear combinations.
- * Returns P521_OK iff all signatures are valid.
+ * A passing batch is probabilistic. Use p521_schnorr_verify for each
+ * signature when individual results are required.
  */
 p521_status_t p521_schnorr_batch_verify(p521_ctx_t *ctx,
                                         size_t count,
@@ -304,8 +387,9 @@ p521_status_t p521_musig_nonce_process(p521_ctx_t *ctx,
                                        const p521_musig_keyagg_t *keyagg);
 
 /**
- * Produce a 66-byte partial signature.
- * SECURITY: Always zeroizes `secnonce` to prevent catastrophic nonce reuse.
+ * Produce a 66-byte partial signature without verifying the result. Use the
+ * session produced by local nonce processing. Both partial signers consume
+ * and zeroize secnonce even on failure.
  */
 p521_status_t p521_musig_partial_sign(p521_ctx_t *ctx,
                                       uint8_t partial_sig[P521_MUSIG_PARTIAL_SIZE],
@@ -313,6 +397,14 @@ p521_status_t p521_musig_partial_sign(p521_ctx_t *ctx,
                                       const uint8_t seckey[P521_SCALAR_SIZE],
                                       const p521_musig_keyagg_t *keyagg,
                                       const p521_musig_session_t *session);
+
+/** Verify using the cached public nonce and clear partial_sig on verification failure. */
+p521_status_t p521_musig_partial_sign_and_verify(p521_ctx_t *ctx,
+                                                 uint8_t partial_sig[P521_MUSIG_PARTIAL_SIZE],
+                                                 p521_musig_secnonce_t *secnonce,
+                                                 const uint8_t seckey[P521_SCALAR_SIZE],
+                                                 const p521_musig_keyagg_t *keyagg,
+                                                 const p521_musig_session_t *session);
 
 /** Verify a signer's partial signature against their pubnonce and compressed pubkey. */
 p521_status_t p521_musig_partial_sig_verify(p521_ctx_t *ctx,
@@ -347,6 +439,19 @@ typedef struct {
     uint8_t public_share[P521_PUBKEY_SIZE];
 } p521_frost_pub_share_t;
 
+/* Authenticated profile announcements for one signing attempt. The caller
+ * supplies the coordinator and every selected signer, including itself. */
+typedef struct {
+    uint32_t id;
+    uint32_t profile;
+} p521_frost_signer_t;
+
+typedef struct {
+    uint32_t coordinator_profile;
+    const p521_frost_signer_t *signers;   /* Strictly increasing nonzero IDs */
+    size_t n_signers;
+} p521_frost_roster_t;
+
 typedef struct {
     uint32_t magic;                      /* Cleared immediately on sign */
     uint32_t id;
@@ -354,15 +459,18 @@ typedef struct {
     uint8_t binding[P521_SCALAR_SIZE];   /* e_i */
     uint8_t hiding_pub[P521_PUBKEY_SIZE];  /* D_i = d_i * G (RFC 9591 §5.2 self-check) */
     uint8_t binding_pub[P521_PUBKEY_SIZE]; /* E_i = e_i * G (RFC 9591 §5.2 self-check) */
+    uint8_t roster_hash[P521_HASH_SIZE]; /* Agreed profile, group key and signing IDs */
 } p521_frost_secnonce_t;
 
 typedef struct {
+    uint32_t profile;
     uint32_t id;
     uint8_t hiding[P521_PUBKEY_SIZE];    /* D_i = d_i * G */
     uint8_t binding[P521_PUBKEY_SIZE];   /* E_i = e_i * G */
 } p521_frost_commitment_t;
 
 typedef struct {
+    uint32_t profile;
     uint32_t id;
     uint8_t share[P521_SCALAR_SIZE];     /* z_i */
 } p521_frost_sig_share_t;
@@ -447,7 +555,17 @@ p521_status_t p521_frost_dkg_finalize(p521_ctx_t *ctx,
 /* --- FROST 2-Round Signing --- */
 
 /**
+ * Check the coordinator's and selected signers' advertised profiles before
+ * requesting commitments. Reject missing (zero), old and unknown profiles.
+ * The application must authenticate the roster and bind it to this session.
+ */
+p521_status_t p521_frost_check_roster(const p521_frost_roster_t *roster);
+
+/**
  * Round 1: generate one-shot signing nonces and public commitments.
+ * Requires an agreed roster containing this signer and satisfying its threshold.
+ * Checks the roster before drawing randomness. Round 2 requires the same
+ * group key and signer IDs. Both outputs are cleared on failure.
  * Always samples 64 bytes of fresh CSPRNG randomness; if `aux_rand` is non-NULL,
  * it is mixed into the CSPRNG output as additional hedging entropy.
  * SECURITY: Never copy or serialize `secnonce_out`.
@@ -456,11 +574,13 @@ p521_status_t p521_frost_nonce_gen(p521_ctx_t *ctx,
                                    p521_frost_secnonce_t *secnonce_out,
                                    p521_frost_commitment_t *commitment_out,
                                    const p521_frost_key_share_t *key_share,
+                                   const p521_frost_roster_t *roster,
                                    const uint8_t aux_rand[P521_AUX_RAND_SIZE]);
 
 /**
- * Round 2: compute a participant's signature share.
- * SECURITY: Always zeroizes `secnonce` to prevent nonce reuse.
+ * Round 2 computes a signature share without verifying it against public_share.
+ * Both share signers check the signer's commitment and consume and zeroize
+ * secnonce even on failure.
  */
 p521_status_t p521_frost_sign_share(p521_ctx_t *ctx,
                                     p521_frost_sig_share_t *sig_share_out,
@@ -469,6 +589,15 @@ p521_status_t p521_frost_sign_share(p521_ctx_t *ctx,
                                     const p521_frost_commitment_t *commitments,
                                     size_t n_commitments,
                                     const uint8_t *msg, size_t msg_len);
+
+/** Also verify the share against key_share->public_share. Clear sig_share_out on verification failure. */
+p521_status_t p521_frost_sign_share_and_verify(p521_ctx_t *ctx,
+                                               p521_frost_sig_share_t *sig_share_out,
+                                               p521_frost_secnonce_t *secnonce,
+                                               const p521_frost_key_share_t *key_share,
+                                               const p521_frost_commitment_t *commitments,
+                                               size_t n_commitments,
+                                               const uint8_t *msg, size_t msg_len);
 
 /** Verify an individual participant's signature share (cheater identification). */
 p521_status_t p521_frost_verify_share(p521_ctx_t *ctx,
@@ -481,8 +610,8 @@ p521_status_t p521_frost_verify_share(p521_ctx_t *ctx,
 
 /**
  * Aggregate signature shares into a standard 132-byte BIP340 Schnorr signature.
- * If `pub_shares` is non-NULL (length `n_shares`), every share is individually
- * verified before aggregation.
+ * If pub_shares is non-NULL (length n_shares), a randomized batch check of
+ * the shares is also performed. The final signature is always checked.
  */
 p521_status_t p521_frost_aggregate(p521_ctx_t *ctx,
                                    uint8_t sig_out[P521_SIG_SIZE],
@@ -514,7 +643,7 @@ typedef struct {
     uint8_t parent_fingerprint[4];
 } p521_bip32_xpub_t;
 
-/** Derive master extended private key from an arbitrary seed (recommended >= 32 bytes). */
+/** Derive a master extended private key from at least 16 seed bytes (recommended >= 32). */
 p521_status_t p521_bip32_master_from_seed(p521_ctx_t *ctx,
                                           p521_bip32_xprv_t *master_out,
                                           const uint8_t *seed, size_t seed_len);
