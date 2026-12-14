@@ -119,6 +119,21 @@ p521_status_t  p521_point_mul_add(p521_ctx_t *ctx, p521_point_t *r,
                                   const p521_scalar_t *p_scalar,
                                   const p521_point_t *p);
 
+/** Multiply a public point by a public 32-bit unsigned integer (fast variable-time). */
+p521_status_t  p521_point_mul_u32(p521_ctx_t *ctx, p521_point_t *r,
+                                  uint32_t scalar_u32, const p521_point_t *p);
+
+/**
+ * Public-input Multi-Scalar Multiplication (Pippenger bucket method):
+ *   r = (g_scalar ? g_scalar * G : O) + sum_{i=0}^{n_terms-1} scalars[i] * points[i]
+ * NOTE: Variable-time; use ONLY on public verification/aggregation inputs.
+ */
+p521_status_t  p521_point_msm(p521_ctx_t *ctx, p521_point_t *r,
+                              const p521_scalar_t *g_scalar,
+                              size_t n_terms,
+                              const p521_scalar_t *scalars,
+                              p521_point_t *const *points);
+
 /* --- Internal Tagged Hash Helpers (src/hash.c) --- */
 typedef struct p521_tagged_ctx p521_tagged_ctx_t;
 

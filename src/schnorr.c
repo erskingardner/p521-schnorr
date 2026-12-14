@@ -1,5 +1,6 @@
 #include "backend.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 /* ============================================================================
@@ -334,42 +335,77 @@ p521_status_t p521_schnorr_batch_verify(p521_ctx_t *ctx,
     if (!ctx) return P521_ERR_INVALID_ARG;
     if (count == 0) return P521_OK;
     if (!sigs || !msgs || !msg_lens || !xonly_pks) return P521_ERR_INVALID_ARG;
+    if (count > SIZE_MAX / (2U * sizeof(p521_scalar_t)) ||
+        count > SIZE_MAX / 32U) {
+        return P521_ERR_INVALID_ARG;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (!sigs[i] || (!msgs[i] && msg_lens[i] > 0) || !xonly_pks[i]) {
+            return P521_ERR_INVALID_ARG;
+        }
+    }
     if (count == 1) {
         return p521_schnorr_verify(ctx, sigs[0], msgs[0], msg_lens[0], xonly_pks[0]);
     }
 
-    /* Check: (sum a_i * s_i) * G == sum (a_i * R_i + (a_i * e_i) * P_i) */
+    /*
+     * Check via a single Pippenger MSM:
+     *   (-sum a_i * s_i) * G + sum_{i=0}^{count-1} (a_i * R_i + (a_i * e_i) * P_i) == O
+     */
     p521_status_t st = P521_ERR_VERIFY_FAILED;
-    p521_scalar_t lhs_s, a_i, s_i, e_i, tmp_s;
+    size_t n_terms = 2U * count;
+    p521_scalar_t *msm_scalars = calloc(n_terms, sizeof(*msm_scalars));
+    p521_point_t **msm_points  = calloc(n_terms, sizeof(*msm_points));
+    uint8_t *weight_stream     = calloc(count - 1U, 32U);
+    p521_point_t *check        = p521_point_new(ctx);
+    p521_shake_ctx_t *rng_xof  = NULL;
+
+    p521_scalar_t lhs_s, neg_lhs_s, a_i, s_i, e_i, tmp_s;
     memset(&lhs_s, 0, sizeof(lhs_s));
+    memset(&neg_lhs_s, 0, sizeof(neg_lhs_s));
     memset(&a_i, 0, sizeof(a_i));
     memset(&s_i, 0, sizeof(s_i));
     memset(&e_i, 0, sizeof(e_i));
     memset(&tmp_s, 0, sizeof(tmp_s));
-    p521_point_t  *rhs = p521_point_new(ctx);
-    p521_point_t  *lhs = p521_point_new(ctx);
-    p521_point_t  *R_i = p521_point_new(ctx);
-    p521_point_t  *P_i = p521_point_new(ctx);
-    p521_point_t  *term = p521_point_new(ctx);
 
-    if (!rhs || !lhs || !R_i || !P_i || !term) {
+    if (!msm_scalars || !msm_points || !weight_stream || !check) {
         st = P521_ERR_ALLOC;
         goto cleanup;
     }
-
-    if (p521_scalar_from_u64(&lhs_s, 0) != P521_OK ||
-        p521_point_set_infinity(ctx, rhs) != P521_OK) {
-        st = P521_ERR_BACKEND;
-        goto cleanup;
-    }
-
-    for (size_t i = 0; i < count; ++i) {
-        if (!sigs[i] || (!msgs[i] && msg_lens[i] > 0) || !xonly_pks[i]) {
-            st = P521_ERR_INVALID_ARG;
+    for (size_t k = 0; k < n_terms; ++k) {
+        msm_points[k] = p521_point_new(ctx);
+        if (!msm_points[k]) {
+            st = P521_ERR_ALLOC;
             goto cleanup;
         }
+    }
+
+    /* Draw one 32-byte CSPRNG seed and expand all (count - 1) 256-bit weights via SHAKE256 */
+    uint8_t seed[32];
+    st = p521_backend_rand_bytes(seed, sizeof(seed));
+    if (st != P521_OK) goto cleanup;
+    rng_xof = p521_backend_shake256_new();
+    if (!rng_xof) {
+        p521_backend_memzero(seed, sizeof(seed));
+        st = P521_ERR_ALLOC;
+        goto cleanup;
+    }
+    st = p521_backend_shake256_update(rng_xof, seed, sizeof(seed));
+    p521_backend_memzero(seed, sizeof(seed));
+    if (st == P521_OK) {
+        st = p521_backend_shake256_final(rng_xof, weight_stream, (count - 1U) * 32U);
+    }
+    p521_backend_shake256_free(rng_xof);
+    rng_xof = NULL;
+    if (st != P521_OK) goto cleanup;
+
+    p521_scalar_from_u64(&lhs_s, 0);
+
+    for (size_t i = 0; i < count; ++i) {
         const uint8_t *r_bytes = sigs[i];
         const uint8_t *s_bytes = sigs[i] + P521_XONLY_PUBKEY_SIZE;
+        p521_point_t *R_i = msm_points[2U * i];
+        p521_point_t *P_i = msm_points[2U * i + 1U];
 
         if (p521_point_from_xonly(ctx, P_i, xonly_pks[i]) != P521_OK ||
             p521_point_from_xonly(ctx, R_i, r_bytes) != P521_OK ||
@@ -388,61 +424,54 @@ p521_status_t p521_schnorr_batch_verify(p521_ctx_t *ctx,
         if (hst != P521_OK) { st = hst; goto cleanup; }
 
         if (i == 0) {
-            st = p521_scalar_from_u64(&a_i, 1);
+            p521_scalar_from_u64(&a_i, 1);
         } else {
-            /* 256-bit random weight in [1, 2^256 - 1] */
-            uint8_t wbuf[32];
-            st = p521_backend_rand_bytes(wbuf, sizeof(wbuf));
-            if (st == P521_OK) {
-                st = p521_scalar_from_wide_bytes(ctx, &a_i, wbuf, sizeof(wbuf));
-                if (st == P521_OK && p521_scalar_is_zero(&a_i)) {
-                    st = p521_scalar_from_u64(&a_i, 1);
-                }
+            const uint8_t *wptr = weight_stream + (i - 1U) * 32U;
+            st = p521_scalar_from_wide_bytes(ctx, &a_i, wptr, 32U);
+            if (st != P521_OK) goto cleanup;
+            if (p521_scalar_is_zero(&a_i)) {
+                p521_scalar_from_u64(&a_i, 1);
             }
-            p521_backend_memzero(wbuf, sizeof(wbuf));
         }
-        if (st != P521_OK) goto cleanup;
 
         /* lhs_s += a_i * s_i */
-        if (p521_scalar_mul(ctx, &tmp_s, &a_i, &s_i) != P521_OK ||
-            p521_scalar_add(ctx, &lhs_s, &lhs_s, &tmp_s) != P521_OK) {
-            st = P521_ERR_BACKEND;
-            goto cleanup;
-        }
+        p521_scalar_mul(ctx, &tmp_s, &a_i, &s_i);
+        p521_scalar_add(ctx, &lhs_s, &lhs_s, &tmp_s);
 
-        /* rhs += a_i * R_i */
-        if (p521_point_mul(ctx, term, &a_i, R_i) != P521_OK ||
-            p521_point_add(ctx, rhs, rhs, term) != P521_OK) {
-            st = P521_ERR_BACKEND;
-            goto cleanup;
-        }
-
-        /* rhs += (a_i * e_i) * P_i */
-        if (p521_scalar_mul(ctx, &tmp_s, &a_i, &e_i) != P521_OK ||
-            p521_point_mul(ctx, term, &tmp_s, P_i) != P521_OK ||
-            p521_point_add(ctx, rhs, rhs, term) != P521_OK) {
-            st = P521_ERR_BACKEND;
-            goto cleanup;
-        }
+        /* MSM term 2*i: a_i * R_i (256-bit short weight!) */
+        msm_scalars[2U * i] = a_i;
+        /* MSM term 2*i + 1: (a_i * e_i) * P_i */
+        p521_scalar_mul(ctx, &msm_scalars[2U * i + 1U], &a_i, &e_i);
     }
 
-    if (p521_point_mul_gen(ctx, lhs, &lhs_s) != P521_OK) {
-        st = P521_ERR_BACKEND;
-        goto cleanup;
-    }
+    p521_scalar_neg(ctx, &neg_lhs_s, &lhs_s);
+    st = p521_point_msm(ctx, check, &neg_lhs_s, n_terms, msm_scalars, msm_points);
+    if (st != P521_OK) goto cleanup;
 
-    st = p521_point_equal(ctx, lhs, rhs) ? P521_OK : P521_ERR_VERIFY_FAILED;
+    st = p521_point_is_infinity(ctx, check) ? P521_OK : P521_ERR_VERIFY_FAILED;
 
 cleanup:
+    p521_backend_shake256_free(rng_xof);
+    if (weight_stream) {
+        p521_backend_memzero(weight_stream, (count - 1U) * 32U);
+        free(weight_stream);
+    }
+    if (msm_scalars) {
+        p521_backend_memzero(msm_scalars, n_terms * sizeof(*msm_scalars));
+        free(msm_scalars);
+    }
+    if (msm_points) {
+        for (size_t k = 0; k < n_terms; ++k) {
+            p521_point_free(msm_points[k]);
+        }
+        free(msm_points);
+    }
+    p521_point_free(check);
     p521_scalar_clear(&lhs_s);
+    p521_scalar_clear(&neg_lhs_s);
     p521_scalar_clear(&a_i);
     p521_scalar_clear(&s_i);
     p521_scalar_clear(&e_i);
     p521_scalar_clear(&tmp_s);
-    p521_point_free(rhs);
-    p521_point_free(lhs);
-    p521_point_free(R_i);
-    p521_point_free(P_i);
-    p521_point_free(term);
     return st;
 }

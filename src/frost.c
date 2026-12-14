@@ -42,24 +42,22 @@ static p521_status_t eval_poly(p521_ctx_t *ctx,
     return st;
 }
 
-/* Compute Feldman VSS evaluation: sum_{k=0}^{t-1} x^k * C_k (Horner) */
+/* Compute Feldman VSS evaluation on compressed points: sum_{k=0}^{t-1} x^k * C_k (Horner, 32-bit mul) */
 static p521_status_t eval_vss_commitments(p521_ctx_t *ctx,
                                           p521_point_t *out,
                                           const uint8_t (*commitments)[P521_PUBKEY_SIZE],
                                           uint32_t threshold,
                                           uint32_t x_id) {
-    p521_scalar_t x;
     p521_point_t *Ck = p521_point_new(ctx);
     if (!Ck) {
         return P521_ERR_ALLOC;
     }
 
-    p521_status_t st = p521_scalar_from_u64(&x, x_id);
-    if (st == P521_OK) st = p521_point_set_infinity(ctx, out);
+    p521_status_t st = p521_point_set_infinity(ctx, out);
 
     for (uint32_t k = threshold; st == P521_OK && k > 0; --k) {
         if (!p521_point_is_infinity(ctx, out)) {
-            st = p521_point_mul(ctx, out, &x, out);
+            st = p521_point_mul_u32(ctx, out, x_id, out);
         }
         if (st == P521_OK) {
             st = p521_point_from_compressed(ctx, Ck, commitments[k - 1]);
@@ -69,8 +67,25 @@ static p521_status_t eval_vss_commitments(p521_ctx_t *ctx,
         }
     }
 
-    p521_scalar_clear(&x);
     p521_point_free(Ck);
+    return st;
+}
+
+/* Compute Feldman VSS evaluation on pre-summed points: sum_{k=0}^{t-1} x^k * C_sum[k] */
+static p521_status_t eval_vss_points(p521_ctx_t *ctx,
+                                     p521_point_t *out,
+                                     p521_point_t *const *c_sum,
+                                     uint32_t threshold,
+                                     uint32_t x_id) {
+    p521_status_t st = p521_point_set_infinity(ctx, out);
+    for (uint32_t k = threshold; st == P521_OK && k > 0; --k) {
+        if (!p521_point_is_infinity(ctx, out)) {
+            st = p521_point_mul_u32(ctx, out, x_id, out);
+        }
+        if (st == P521_OK) {
+            st = p521_point_add(ctx, out, out, c_sum[k - 1]);
+        }
+    }
     return st;
 }
 
@@ -112,90 +127,124 @@ static p521_status_t compute_lagrange(p521_ctx_t *ctx,
     return st;
 }
 
-/* Compute binding factor rho_j = H("P521/FROST/rho", group_pk || be64(msg_len) || msg || B || be32(j)) */
-static p521_status_t compute_binding_factor(p521_ctx_t *ctx,
-                                            p521_scalar_t *rho_out,
-                                            uint32_t id,
-                                            const uint8_t group_pubkey[P521_PUBKEY_SIZE],
-                                            const p521_frost_commitment_t *sorted,
-                                            size_t n,
-                                            const uint8_t *msg, size_t msg_len) {
-    p521_tagged_ctx_t *h = p521_tagged_new("P521/FROST/rho");
-    if (!h) return P521_ERR_ALLOC;
+typedef struct {
+    size_t n;
+    p521_frost_commitment_t *sorted;
+    p521_point_t **Di;
+    p521_point_t **Ei;
+    p521_scalar_t *rhos;
+    uint8_t R_x[P521_XONLY_PUBKEY_SIZE];
+    int r_odd;
+    p521_scalar_t c;
+} frost_prepared_session_t;
 
-    p521_status_t st = p521_tagged_update(h, group_pubkey, P521_PUBKEY_SIZE);
-    if (st == P521_OK) st = p521_tagged_update_u64_be(h, (uint64_t)msg_len);
-    if (st == P521_OK && msg_len > 0) st = p521_tagged_update(h, msg, msg_len);
-    for (size_t k = 0; st == P521_OK && k < n; ++k) {
-        st = p521_tagged_update_u32_be(h, sorted[k].id);
-        if (st == P521_OK) st = p521_tagged_update(h, sorted[k].hiding, P521_PUBKEY_SIZE);
-        if (st == P521_OK) st = p521_tagged_update(h, sorted[k].binding, P521_PUBKEY_SIZE);
+static void frost_session_cleanup(frost_prepared_session_t *sess) {
+    if (!sess) return;
+    free(sess->sorted);
+    if (sess->Di) {
+        for (size_t i = 0; i < sess->n; ++i) p521_point_free(sess->Di[i]);
+        free(sess->Di);
     }
-    if (st == P521_OK) st = p521_tagged_update_u32_be(h, id);
-    if (st == P521_OK) st = p521_tagged_final_scalar(ctx, h, rho_out);
-    p521_tagged_free(h);
-    return st;
+    if (sess->Ei) {
+        for (size_t i = 0; i < sess->n; ++i) p521_point_free(sess->Ei[i]);
+        free(sess->Ei);
+    }
+    if (sess->rhos) {
+        p521_backend_memzero(sess->rhos, sess->n * sizeof(*sess->rhos));
+        free(sess->rhos);
+    }
+    p521_scalar_clear(&sess->c);
+    memset(sess, 0, sizeof(*sess));
 }
 
-/* Sort and validate commitments, compute group commitment R and challenge c */
+/*
+ * Sort and validate commitments, pre-absorb the common binding-factor prefix once,
+ * compute all rho_i via sponge cloning, and compute R = sum D_i + MSM(rho_i, E_i)
+ * and challenge c in O(n) total operations.
+ */
 static p521_status_t frost_prepare_session(p521_ctx_t *ctx,
                                            const p521_frost_commitment_t *commitments,
                                            size_t n_commitments,
                                            const uint8_t group_pubkey[P521_PUBKEY_SIZE],
                                            const uint8_t *msg, size_t msg_len,
-                                           p521_frost_commitment_t **sorted_out,
-                                           uint8_t R_x_out[P521_XONLY_PUBKEY_SIZE],
-                                           int *r_odd_out,
-                                           p521_scalar_t *challenge_out) {
+                                           frost_prepared_session_t *sess_out) {
+    memset(sess_out, 0, sizeof(*sess_out));
     if (n_commitments == 0 || n_commitments > P521_FROST_MAX_PARTICIPANTS ||
         n_commitments > SIZE_MAX / sizeof(p521_frost_commitment_t)) {
         return P521_ERR_INVALID_ARG;
     }
     if (p521_pubkey_verify(ctx, group_pubkey) != P521_OK) return P521_ERR_INVALID_POINT;
 
-    p521_frost_commitment_t *sorted = calloc(n_commitments, sizeof(*sorted));
-    if (!sorted) return P521_ERR_ALLOC;
-    memcpy(sorted, commitments, n_commitments * sizeof(*sorted));
-    qsort(sorted, n_commitments, sizeof(*sorted), cmp_commitment_by_id);
+    sess_out->n = n_commitments;
+    sess_out->sorted = calloc(n_commitments, sizeof(*sess_out->sorted));
+    sess_out->Di     = calloc(n_commitments, sizeof(*sess_out->Di));
+    sess_out->Ei     = calloc(n_commitments, sizeof(*sess_out->Ei));
+    sess_out->rhos   = calloc(n_commitments, sizeof(*sess_out->rhos));
 
-    for (size_t i = 0; i < n_commitments; ++i) {
-        if (sorted[i].id == 0) {
-            free(sorted);
-            return P521_ERR_INVALID_ARG;
-        }
-        if (i > 0 && sorted[i].id == sorted[i - 1].id) {
-            free(sorted);
-            return P521_ERR_DUPLICATE_ID;
-        }
-    }
-
-    p521_status_t st = P521_ERR_BACKEND;
-    p521_point_t *R = p521_point_new(ctx);
-    p521_point_t *Di = p521_point_new(ctx);
-    p521_point_t *Ei = p521_point_new(ctx);
-    p521_point_t *term = p521_point_new(ctx);
-    p521_scalar_t rho;
-    memset(&rho, 0, sizeof(rho));
+    p521_status_t st = P521_ERR_ALLOC;
+    p521_point_t *D_sum = p521_point_new(ctx);
+    p521_point_t *E_msm = p521_point_new(ctx);
+    p521_point_t *R     = p521_point_new(ctx);
+    p521_tagged_ctx_t *rho_base = NULL;
     p521_tagged_ctx_t *hc = NULL;
 
-    if (!R || !Di || !Ei || !term) {
-        st = P521_ERR_ALLOC;
+    if (!sess_out->sorted || !sess_out->Di || !sess_out->Ei || !sess_out->rhos ||
+        !D_sum || !E_msm || !R) {
         goto cleanup;
     }
+    for (size_t i = 0; i < n_commitments; ++i) {
+        sess_out->Di[i] = p521_point_new(ctx);
+        sess_out->Ei[i] = p521_point_new(ctx);
+        if (!sess_out->Di[i] || !sess_out->Ei[i]) goto cleanup;
+    }
 
-    st = p521_point_set_infinity(ctx, R);
+    memcpy(sess_out->sorted, commitments, n_commitments * sizeof(*sess_out->sorted));
+    qsort(sess_out->sorted, n_commitments, sizeof(*sess_out->sorted), cmp_commitment_by_id);
+
+    for (size_t i = 0; i < n_commitments; ++i) {
+        if (sess_out->sorted[i].id == 0) {
+            st = P521_ERR_INVALID_ARG;
+            goto cleanup;
+        }
+        if (i > 0 && sess_out->sorted[i].id == sess_out->sorted[i - 1].id) {
+            st = P521_ERR_DUPLICATE_ID;
+            goto cleanup;
+        }
+    }
+
+    /* Absorb common prefix group_pubkey || be64(msg_len) || msg || B ONCE */
+    rho_base = p521_tagged_new("P521/FROST/rho");
+    if (!rho_base) { st = P521_ERR_ALLOC; goto cleanup; }
+    st = p521_tagged_update(rho_base, group_pubkey, P521_PUBKEY_SIZE);
+    if (st == P521_OK) st = p521_tagged_update_u64_be(rho_base, (uint64_t)msg_len);
+    if (st == P521_OK && msg_len > 0) st = p521_tagged_update(rho_base, msg, msg_len);
+    for (size_t i = 0; st == P521_OK && i < n_commitments; ++i) {
+        st = p521_tagged_update_u32_be(rho_base, sess_out->sorted[i].id);
+        if (st == P521_OK) st = p521_tagged_update(rho_base, sess_out->sorted[i].hiding, P521_PUBKEY_SIZE);
+        if (st == P521_OK) st = p521_tagged_update(rho_base, sess_out->sorted[i].binding, P521_PUBKEY_SIZE);
+    }
+    if (st != P521_OK) goto cleanup;
+
+    st = p521_point_set_infinity(ctx, D_sum);
     if (st != P521_OK) goto cleanup;
 
     for (size_t i = 0; i < n_commitments; ++i) {
-        if ((st = p521_point_from_compressed(ctx, Di, sorted[i].hiding)) != P521_OK ||
-            (st = p521_point_from_compressed(ctx, Ei, sorted[i].binding)) != P521_OK ||
-            (st = compute_binding_factor(ctx, &rho, sorted[i].id, group_pubkey,
-                                         sorted, n_commitments, msg, msg_len)) != P521_OK ||
-            (st = p521_point_mul(ctx, term, &rho, Ei)) != P521_OK ||
-            (st = p521_point_add(ctx, term, Di, term)) != P521_OK ||
-            (st = p521_point_add(ctx, R, R, term)) != P521_OK) {
+        if ((st = p521_point_from_compressed(ctx, sess_out->Di[i], sess_out->sorted[i].hiding)) != P521_OK ||
+            (st = p521_point_from_compressed(ctx, sess_out->Ei[i], sess_out->sorted[i].binding)) != P521_OK ||
+            (st = p521_point_add(ctx, D_sum, D_sum, sess_out->Di[i])) != P521_OK) {
             goto cleanup;
         }
+        p521_tagged_ctx_t *rho_i = p521_tagged_clone(rho_base);
+        if (!rho_i) { st = P521_ERR_ALLOC; goto cleanup; }
+        st = p521_tagged_update_u32_be(rho_i, sess_out->sorted[i].id);
+        if (st == P521_OK) st = p521_tagged_final_scalar(ctx, rho_i, &sess_out->rhos[i]);
+        p521_tagged_free(rho_i);
+        if (st != P521_OK) goto cleanup;
+    }
+
+    if ((st = p521_point_msm(ctx, E_msm, NULL, n_commitments, sess_out->rhos, sess_out->Ei)) != P521_OK ||
+        (st = p521_point_add(ctx, R, D_sum, E_msm)) != P521_OK) {
+        goto cleanup;
     }
 
     if (p521_point_is_infinity(ctx, R)) {
@@ -203,30 +252,29 @@ static p521_status_t frost_prepare_session(p521_ctx_t *ctx,
         goto cleanup;
     }
 
-    st = p521_point_to_xonly(ctx, R_x_out, r_odd_out, R);
+    st = p521_point_to_xonly(ctx, sess_out->R_x, &sess_out->r_odd, R);
     if (st != P521_OK) goto cleanup;
 
     hc = p521_tagged_new("P521/BIP340/challenge");
     if (!hc) { st = P521_ERR_ALLOC; goto cleanup; }
-    if ((st = p521_tagged_update(hc, R_x_out, P521_XONLY_PUBKEY_SIZE)) != P521_OK ||
+    if ((st = p521_tagged_update(hc, sess_out->R_x, P521_XONLY_PUBKEY_SIZE)) != P521_OK ||
         (st = p521_tagged_update(hc, group_pubkey + 1, P521_XONLY_PUBKEY_SIZE)) != P521_OK ||
         (st = p521_tagged_update(hc, msg, msg_len)) != P521_OK ||
-        (st = p521_tagged_final_scalar(ctx, hc, challenge_out)) != P521_OK) {
+        (st = p521_tagged_final_scalar(ctx, hc, &sess_out->c)) != P521_OK) {
         goto cleanup;
     }
 
-    *sorted_out = sorted;
-    sorted = NULL;
     st = P521_OK;
 
 cleanup:
-    free(sorted);
+    if (st != P521_OK) {
+        frost_session_cleanup(sess_out);
+    }
+    p521_tagged_free(rho_base);
     p521_tagged_free(hc);
+    p521_point_free(D_sum);
+    p521_point_free(E_msm);
     p521_point_free(R);
-    p521_point_free(Di);
-    p521_point_free(Ei);
-    p521_point_free(term);
-    p521_scalar_clear(&rho);
     return st;
 }
 
@@ -361,14 +409,13 @@ static p521_status_t dkg_verify_pop(p521_ctx_t *ctx, const p521_frost_dkg_r1_pkg
     p521_status_t st = P521_ERR_VERIFY_FAILED;
     p521_point_t *C0 = p521_point_new(ctx);
     p521_point_t *R  = p521_point_new(ctx);
-    p521_point_t *lhs = p521_point_new(ctx);
-    p521_point_t *rhs = p521_point_new(ctx);
-    p521_point_t *term = p521_point_new(ctx);
-    p521_scalar_t z, c;
+    p521_point_t *chk = p521_point_new(ctx);
+    p521_scalar_t z, c, neg_c;
     memset(&z, 0, sizeof(z));
     memset(&c, 0, sizeof(c));
+    memset(&neg_c, 0, sizeof(neg_c));
 
-    if (!C0 || !R || !lhs || !rhs || !term) {
+    if (!C0 || !R || !chk) {
         st = P521_ERR_ALLOC;
         goto cleanup;
     }
@@ -385,24 +432,22 @@ static p521_status_t dkg_verify_pop(p521_ctx_t *ctx, const p521_frost_dkg_r1_pkg
         goto cleanup;
     }
 
-    /* Check z*G == R + c*C0 */
-    if (p521_point_mul_gen(ctx, lhs, &z) != P521_OK ||
-        p521_point_mul(ctx, term, &c, C0) != P521_OK ||
-        p521_point_add(ctx, rhs, R, term) != P521_OK) {
+    /* Check z*G + (-c)*C0 == R via Shamir's trick */
+    if (p521_scalar_neg(ctx, &neg_c, &c) != P521_OK ||
+        p521_point_mul_add(ctx, chk, &z, &neg_c, C0) != P521_OK) {
         st = P521_ERR_BACKEND;
         goto cleanup;
     }
 
-    st = p521_point_equal(ctx, lhs, rhs) ? P521_OK : P521_ERR_VERIFY_FAILED;
+    st = p521_point_equal(ctx, chk, R) ? P521_OK : P521_ERR_VERIFY_FAILED;
 
 cleanup:
     p521_point_free(C0);
     p521_point_free(R);
-    p521_point_free(lhs);
-    p521_point_free(rhs);
-    p521_point_free(term);
+    p521_point_free(chk);
     p521_scalar_clear(&z);
     p521_scalar_clear(&c);
+    p521_scalar_clear(&neg_c);
     return st;
 }
 
@@ -670,11 +715,26 @@ p521_status_t p521_frost_dkg_finalize(p521_ctx_t *ctx,
         goto cleanup;
     }
 
-    /* Sum group pubkey Y = sum C_{i,0} and verify each received share against sender's VSS */
+    p521_point_t **c_sum = calloc(secret->threshold, sizeof(*c_sum));
+    if (!c_sum) {
+        st = P521_ERR_ALLOC;
+        goto cleanup_early;
+    }
+    for (uint32_t k = 0; k < secret->threshold; ++k) {
+        c_sum[k] = p521_point_new(ctx);
+        if (!c_sum[k] || p521_point_set_infinity(ctx, c_sum[k]) != P521_OK) {
+            st = P521_ERR_ALLOC;
+            goto cleanup_early;
+        }
+    }
+
+    /* Sum C_sum[k] = sum_i C_{i,k} once in O(n * t) and verify each received share */
     for (size_t i = 0; i < n_r1; ++i) {
-        if ((st = p521_point_from_compressed(ctx, C0, r1_pkgs[i].commitments[0])) != P521_OK ||
-            (st = p521_point_add(ctx, Y, Y, C0)) != P521_OK) {
-            goto cleanup;
+        for (uint32_t k = 0; k < secret->threshold; ++k) {
+            if ((st = p521_point_from_compressed(ctx, C0, r1_pkgs[i].commitments[k])) != P521_OK ||
+                (st = p521_point_add(ctx, c_sum[k], c_sum[k], C0)) != P521_OK) {
+                goto cleanup;
+            }
         }
 
         /* Find matching Round 2 share from r1_pkgs[i].id -> secret->id */
@@ -722,28 +782,20 @@ p521_status_t p521_frost_dkg_finalize(p521_ctx_t *ctx,
         if (st != P521_OK) goto cleanup;
     }
 
+    if ((st = p521_point_copy(Y, c_sum[0])) != P521_OK) goto cleanup;
     if (p521_point_is_infinity(ctx, Y) || p521_scalar_is_zero(&s_acc)) {
         st = P521_ERR_INVALID_KEY;
         goto cleanup;
     }
 
-    /* Compute and validate every participant's public verifying share (ensuring non-infinity) */
+    /* Compute and validate every participant's public verifying share in O(n * t) */
     if (pub_shares_out) {
         memset(pub_shares_out, 0, n_r1 * sizeof(*pub_shares_out));
     }
     for (size_t m = 0; m < n_r1; ++m) {
         uint32_t pid = r1_pkgs[m].id;
-        st = p521_point_set_infinity(ctx, Yi);
+        st = eval_vss_points(ctx, Yi, c_sum, secret->threshold, pid);
         if (st != P521_OK) goto cleanup;
-        for (size_t i = 0; i < n_r1; ++i) {
-            const uint8_t (*vss_c)[P521_PUBKEY_SIZE] =
-                (const uint8_t (*)[P521_PUBKEY_SIZE])r1_pkgs[i].commitments;
-            st = eval_vss_commitments(ctx, rhs, vss_c,
-                                      r1_pkgs[i].threshold, pid);
-            if (st != P521_OK) goto cleanup;
-            st = p521_point_add(ctx, Yi, Yi, rhs);
-            if (st != P521_OK) goto cleanup;
-        }
         if (p521_point_is_infinity(ctx, Yi)) {
             st = P521_ERR_INVALID_KEY;
             goto cleanup;
@@ -771,6 +823,13 @@ p521_status_t p521_frost_dkg_finalize(p521_ctx_t *ctx,
     st = P521_OK;
 
 cleanup:
+cleanup_early:
+    if (c_sum) {
+        for (uint32_t k = 0; k < secret->threshold; ++k) {
+            p521_point_free(c_sum[k]);
+        }
+        free(c_sum);
+    }
     p521_backend_memzero(self_share_bytes, sizeof(self_share_bytes));
     p521_scalar_clear(&s_acc);
     p521_scalar_clear(&s_ij);
@@ -927,13 +986,10 @@ p521_status_t p521_frost_sign_share(p521_ctx_t *ctx,
     memset(sig_share_out, 0, sizeof(*sig_share_out));
 
     p521_status_t st = P521_ERR_BACKEND;
-    p521_frost_commitment_t *sorted = NULL;
-    uint8_t R_x[P521_XONLY_PUBKEY_SIZE];
-    int r_odd = 0;
+    frost_prepared_session_t sess;
+    memset(&sess, 0, sizeof(sess));
 
-    p521_scalar_t c, rho, lambda, d_i, e_i, s_i, z_i, tmp;
-    memset(&c, 0, sizeof(c));
-    memset(&rho, 0, sizeof(rho));
+    p521_scalar_t lambda, d_i, e_i, s_i, z_i, tmp;
     memset(&lambda, 0, sizeof(lambda));
     memset(&d_i, 0, sizeof(d_i));
     memset(&e_i, 0, sizeof(e_i));
@@ -942,27 +998,25 @@ p521_status_t p521_frost_sign_share(p521_ctx_t *ctx,
     memset(&tmp, 0, sizeof(tmp));
 
     st = frost_prepare_session(ctx, commitments, n_commitments, key_share->group_pubkey,
-                               msg, msg_len, &sorted, R_x, &r_odd, &c);
+                               msg, msg_len, &sess);
     if (st != P521_OK) goto cleanup;
 
     /* RFC 9591 §5.2: verify signer's own (D_i, E_i) appears unmodified in commitments */
-    const p521_frost_commitment_t *my_comm = NULL;
+    size_t my_idx = n_commitments;
     for (size_t i = 0; i < n_commitments; ++i) {
-        if (sorted[i].id == key_share->id) {
-            my_comm = &sorted[i];
+        if (sess.sorted[i].id == key_share->id) {
+            my_idx = i;
             break;
         }
     }
-    if (!my_comm ||
-        p521_backend_ct_memcmp(my_comm->hiding, local_sn.hiding_pub, P521_PUBKEY_SIZE) != 0 ||
-        p521_backend_ct_memcmp(my_comm->binding, local_sn.binding_pub, P521_PUBKEY_SIZE) != 0) {
+    if (my_idx == n_commitments ||
+        p521_backend_ct_memcmp(sess.sorted[my_idx].hiding, local_sn.hiding_pub, P521_PUBKEY_SIZE) != 0 ||
+        p521_backend_ct_memcmp(sess.sorted[my_idx].binding, local_sn.binding_pub, P521_PUBKEY_SIZE) != 0) {
         st = P521_ERR_VERIFY_FAILED;
         goto cleanup;
     }
 
-    if ((st = compute_binding_factor(ctx, &rho, key_share->id, key_share->group_pubkey,
-                                     sorted, n_commitments, msg, msg_len)) != P521_OK ||
-        (st = compute_lagrange(ctx, &lambda, key_share->id, sorted, n_commitments)) != P521_OK ||
+    if ((st = compute_lagrange(ctx, &lambda, key_share->id, sess.sorted, n_commitments)) != P521_OK ||
         (st = p521_scalar_from_bytes(ctx, &d_i, local_sn.hiding)) != P521_OK ||
         (st = p521_scalar_from_bytes(ctx, &e_i, local_sn.binding)) != P521_OK ||
         (st = p521_scalar_from_bytes(ctx, &s_i, key_share->secret_share)) != P521_OK) {
@@ -974,7 +1028,7 @@ p521_status_t p521_frost_sign_share(p521_ctx_t *ctx,
     }
 
     /* BIP340 parity adjustments */
-    if (r_odd) {
+    if (sess.r_odd) {
         if ((st = p521_scalar_neg(ctx, &d_i, &d_i)) != P521_OK ||
             (st = p521_scalar_neg(ctx, &e_i, &e_i)) != P521_OK) {
             goto cleanup;
@@ -985,10 +1039,10 @@ p521_status_t p521_frost_sign_share(p521_ctx_t *ctx,
     }
 
     /* z_i = d_i + rho_i * e_i + lambda_i * s_i * c mod n */
-    if ((st = p521_scalar_mul(ctx, &tmp, &rho, &e_i)) != P521_OK ||
+    if ((st = p521_scalar_mul(ctx, &tmp, &sess.rhos[my_idx], &e_i)) != P521_OK ||
         (st = p521_scalar_add(ctx, &z_i, &d_i, &tmp)) != P521_OK ||
         (st = p521_scalar_mul(ctx, &tmp, &lambda, &s_i)) != P521_OK ||
-        (st = p521_scalar_mul(ctx, &tmp, &tmp, &c)) != P521_OK ||
+        (st = p521_scalar_mul(ctx, &tmp, &tmp, &sess.c)) != P521_OK ||
         (st = p521_scalar_add(ctx, &z_i, &z_i, &tmp)) != P521_OK) {
         goto cleanup;
     }
@@ -998,15 +1052,82 @@ p521_status_t p521_frost_sign_share(p521_ctx_t *ctx,
 
 cleanup:
     p521_backend_memzero(&local_sn, sizeof(local_sn));
-    free(sorted);
-    p521_scalar_clear(&c);
-    p521_scalar_clear(&rho);
+    frost_session_cleanup(&sess);
     p521_scalar_clear(&lambda);
     p521_scalar_clear(&d_i);
     p521_scalar_clear(&e_i);
     p521_scalar_clear(&s_i);
     p521_scalar_clear(&z_i);
     p521_scalar_clear(&tmp);
+    return st;
+}
+
+static p521_status_t frost_verify_share_prepared(p521_ctx_t *ctx,
+                                                 const p521_frost_sig_share_t *sig_share,
+                                                 const p521_frost_pub_share_t *pub_share,
+                                                 const uint8_t group_pubkey[P521_PUBKEY_SIZE],
+                                                 const frost_prepared_session_t *sess) {
+    size_t my_idx = sess->n;
+    for (size_t i = 0; i < sess->n; ++i) {
+        if (sess->sorted[i].id == sig_share->id) {
+            my_idx = i;
+            break;
+        }
+    }
+    if (my_idx == sess->n) return P521_ERR_VERIFY_FAILED;
+
+    p521_status_t st = P521_ERR_VERIFY_FAILED;
+    p521_scalar_t lambda, z_i, lc;
+    memset(&lambda, 0, sizeof(lambda));
+    memset(&z_i, 0, sizeof(z_i));
+    memset(&lc, 0, sizeof(lc));
+    p521_point_t *Ri   = p521_point_new(ctx);
+    p521_point_t *Yi   = p521_point_new(ctx);
+    p521_point_t *chk  = p521_point_new(ctx);
+    p521_point_t *term = p521_point_new(ctx);
+
+    if (!Ri || !Yi || !chk || !term) {
+        st = P521_ERR_ALLOC;
+        goto cleanup;
+    }
+
+    if (p521_scalar_from_bytes(ctx, &z_i, sig_share->share) != P521_OK ||
+        p521_point_from_compressed(ctx, Yi, pub_share->public_share) != P521_OK) {
+        st = P521_ERR_VERIFY_FAILED;
+        goto cleanup;
+    }
+
+    st = compute_lagrange(ctx, &lambda, sig_share->id, sess->sorted, sess->n);
+    if (st != P521_OK) goto cleanup;
+
+    /* Ri = Di + rho_i * Ei; negate if r_odd */
+    if ((st = p521_point_mul(ctx, term, &sess->rhos[my_idx], sess->Ei[my_idx])) != P521_OK ||
+        (st = p521_point_add(ctx, Ri, sess->Di[my_idx], term)) != P521_OK) {
+        goto cleanup;
+    }
+    if (sess->r_odd && (st = p521_point_neg(ctx, Ri, Ri)) != P521_OK) goto cleanup;
+
+    /* lc = -(g * lambda_i * c) mod n so z_i*G + lc*Yi == Ri via Shamir's trick */
+    st = p521_scalar_mul(ctx, &lc, &lambda, &sess->c);
+    if (st != P521_OK) goto cleanup;
+    if (group_pubkey[0] != 0x03U) {
+        st = p521_scalar_neg(ctx, &lc, &lc);
+        if (st != P521_OK) goto cleanup;
+    }
+
+    st = p521_point_mul_add(ctx, chk, &z_i, &lc, Yi);
+    if (st != P521_OK) goto cleanup;
+
+    st = p521_point_equal(ctx, chk, Ri) ? P521_OK : P521_ERR_VERIFY_FAILED;
+
+cleanup:
+    p521_scalar_clear(&lambda);
+    p521_scalar_clear(&z_i);
+    p521_scalar_clear(&lc);
+    p521_point_free(Ri);
+    p521_point_free(Yi);
+    p521_point_free(chk);
+    p521_point_free(term);
     return st;
 }
 
@@ -1022,97 +1143,13 @@ p521_status_t p521_frost_verify_share(p521_ctx_t *ctx,
         return P521_ERR_INVALID_ARG;
     }
 
-    p521_status_t st = P521_ERR_VERIFY_FAILED;
-    p521_frost_commitment_t *sorted = NULL;
-    uint8_t R_x[P521_XONLY_PUBKEY_SIZE];
-    int r_odd = 0;
+    frost_prepared_session_t sess;
+    p521_status_t st = frost_prepare_session(ctx, commitments, n_commitments, group_pubkey,
+                                             msg, msg_len, &sess);
+    if (st != P521_OK) return st;
 
-    p521_scalar_t c, rho, lambda, z_i, lc;
-    memset(&c, 0, sizeof(c));
-    memset(&rho, 0, sizeof(rho));
-    memset(&lambda, 0, sizeof(lambda));
-    memset(&z_i, 0, sizeof(z_i));
-    memset(&lc, 0, sizeof(lc));
-    p521_point_t *Di   = p521_point_new(ctx);
-    p521_point_t *Ei   = p521_point_new(ctx);
-    p521_point_t *Ri   = p521_point_new(ctx);
-    p521_point_t *Yi   = p521_point_new(ctx);
-    p521_point_t *lhs  = p521_point_new(ctx);
-    p521_point_t *rhs  = p521_point_new(ctx);
-    p521_point_t *term = p521_point_new(ctx);
-
-    if (!Di || !Ei || !Ri || !Yi || !lhs || !rhs || !term) {
-        st = P521_ERR_ALLOC;
-        goto cleanup;
-    }
-
-    st = frost_prepare_session(ctx, commitments, n_commitments, group_pubkey,
-                               msg, msg_len, &sorted, R_x, &r_odd, &c);
-    if (st != P521_OK) goto cleanup;
-
-    /* Find signer's commitment */
-    const p521_frost_commitment_t *my_comm = NULL;
-    for (size_t i = 0; i < n_commitments; ++i) {
-        if (sorted[i].id == sig_share->id) {
-            my_comm = &sorted[i];
-            break;
-        }
-    }
-    if (!my_comm) {
-        st = P521_ERR_VERIFY_FAILED;
-        goto cleanup;
-    }
-
-    if (p521_scalar_from_bytes(ctx, &z_i, sig_share->share) != P521_OK ||
-        p521_point_from_compressed(ctx, Di, my_comm->hiding) != P521_OK ||
-        p521_point_from_compressed(ctx, Ei, my_comm->binding) != P521_OK ||
-        p521_point_from_compressed(ctx, Yi, pub_share->public_share) != P521_OK) {
-        st = P521_ERR_VERIFY_FAILED;
-        goto cleanup;
-    }
-
-    if ((st = compute_binding_factor(ctx, &rho, sig_share->id, group_pubkey,
-                                     sorted, n_commitments, msg, msg_len)) != P521_OK ||
-        (st = compute_lagrange(ctx, &lambda, sig_share->id, sorted, n_commitments)) != P521_OK) {
-        goto cleanup;
-    }
-
-    /* Ri = Di + rho * Ei; negate if r_odd */
-    if ((st = p521_point_mul(ctx, term, &rho, Ei)) != P521_OK ||
-        (st = p521_point_add(ctx, Ri, Di, term)) != P521_OK) {
-        goto cleanup;
-    }
-    if (r_odd && (st = p521_point_neg(ctx, Ri, Ri)) != P521_OK) goto cleanup;
-
-    /* Negate Yi if group_pubkey has odd y */
-    if (group_pubkey[0] == 0x03U && (st = p521_point_neg(ctx, Yi, Yi)) != P521_OK) {
-        goto cleanup;
-    }
-
-    /* Check z_i * G == Ri + (lambda_i * c) * Yi */
-    if ((st = p521_scalar_mul(ctx, &lc, &lambda, &c)) != P521_OK ||
-        (st = p521_point_mul_gen(ctx, lhs, &z_i)) != P521_OK ||
-        (st = p521_point_mul(ctx, term, &lc, Yi)) != P521_OK ||
-        (st = p521_point_add(ctx, rhs, Ri, term)) != P521_OK) {
-        goto cleanup;
-    }
-
-    st = p521_point_equal(ctx, lhs, rhs) ? P521_OK : P521_ERR_VERIFY_FAILED;
-
-cleanup:
-    free(sorted);
-    p521_scalar_clear(&c);
-    p521_scalar_clear(&rho);
-    p521_scalar_clear(&lambda);
-    p521_scalar_clear(&z_i);
-    p521_scalar_clear(&lc);
-    p521_point_free(Di);
-    p521_point_free(Ei);
-    p521_point_free(Ri);
-    p521_point_free(Yi);
-    p521_point_free(lhs);
-    p521_point_free(rhs);
-    p521_point_free(term);
+    st = frost_verify_share_prepared(ctx, sig_share, pub_share, group_pubkey, &sess);
+    frost_session_cleanup(&sess);
     return st;
 }
 
@@ -1131,21 +1168,72 @@ p521_status_t p521_frost_aggregate(p521_ctx_t *ctx,
     }
 
     p521_status_t st = P521_ERR_BACKEND;
-    p521_frost_commitment_t *sorted = NULL;
-    uint8_t R_x[P521_XONLY_PUBKEY_SIZE];
-    int r_odd = 0;
+    frost_prepared_session_t sess;
+    memset(&sess, 0, sizeof(sess));
 
-    p521_scalar_t c, z_acc, z_i;
-    memset(&c, 0, sizeof(c));
+    p521_scalar_t z_acc, z_i, neg_c;
     memset(&z_acc, 0, sizeof(z_acc));
     memset(&z_i, 0, sizeof(z_i));
+    memset(&neg_c, 0, sizeof(neg_c));
+
+    p521_point_t *Y_even = p521_point_new(ctx);
+    p521_point_t *R_chk  = p521_point_new(ctx);
+
+    size_t n_msm = 3U * n_shares;
+    p521_scalar_t *msm_s = NULL;
+    p521_point_t **msm_p = NULL;
+    p521_point_t **Yi_pts = NULL;
+    uint8_t *w_stream = NULL;
+
+    if (!Y_even || !R_chk) {
+        st = P521_ERR_ALLOC;
+        goto cleanup;
+    }
 
     st = frost_prepare_session(ctx, commitments, n_commitments, group_pubkey,
-                               msg, msg_len, &sorted, R_x, &r_odd, &c);
+                               msg, msg_len, &sess);
     if (st != P521_OK) goto cleanup;
 
-    st = p521_scalar_from_u64(&z_acc, 0);
-    if (st != P521_OK) goto cleanup;
+    p521_scalar_from_u64(&z_acc, 0);
+
+    if (pub_shares) {
+        msm_s = calloc(n_msm, sizeof(*msm_s));
+        msm_p = calloc(n_msm, sizeof(*msm_p));
+        Yi_pts = calloc(n_shares, sizeof(*Yi_pts));
+        if (n_shares > 1) {
+            w_stream = calloc(n_shares - 1U, 32U);
+            if (!w_stream) { st = P521_ERR_ALLOC; goto cleanup; }
+        }
+        if (!msm_s || !msm_p || !Yi_pts) {
+            st = P521_ERR_ALLOC;
+            goto cleanup;
+        }
+        for (size_t i = 0; i < n_shares; ++i) {
+            Yi_pts[i] = p521_point_new(ctx);
+            if (!Yi_pts[i]) { st = P521_ERR_ALLOC; goto cleanup; }
+        }
+        if (n_shares > 1) {
+            uint8_t seed[32];
+            st = p521_backend_rand_bytes(seed, sizeof(seed));
+            if (st != P521_OK) goto cleanup;
+            p521_shake_ctx_t *xof = p521_backend_shake256_new();
+            if (!xof) {
+                p521_backend_memzero(seed, sizeof(seed));
+                st = P521_ERR_ALLOC;
+                goto cleanup;
+            }
+            st = p521_backend_shake256_update(xof, seed, sizeof(seed));
+            p521_backend_memzero(seed, sizeof(seed));
+            if (st == P521_OK) {
+                st = p521_backend_shake256_final(xof, w_stream, (n_shares - 1U) * 32U);
+            }
+            p521_backend_shake256_free(xof);
+            if (st != P521_OK) goto cleanup;
+        }
+    }
+
+    p521_scalar_t g_sum;
+    p521_scalar_from_u64(&g_sum, 0);
 
     /* Ensure every commitment ID has a matching share (no duplicates/missing) */
     for (size_t i = 0; i < n_shares; ++i) {
@@ -1155,17 +1243,25 @@ p521_status_t p521_frost_aggregate(p521_ctx_t *ctx,
                 goto cleanup;
             }
         }
-        int in_commitments = 0;
+        size_t s_idx = n_commitments;
         for (size_t j = 0; j < n_commitments; ++j) {
-            if (sorted[j].id == sig_shares[i].id) {
-                in_commitments = 1;
+            if (sess.sorted[j].id == sig_shares[i].id) {
+                s_idx = j;
                 break;
             }
         }
-        if (!in_commitments) {
+        if (s_idx == n_commitments) {
             st = P521_ERR_INVALID_ARG;
             goto cleanup;
         }
+
+        st = p521_scalar_from_bytes(ctx, &z_i, sig_shares[i].share);
+        if (st != P521_OK) {
+            st = P521_ERR_VERIFY_FAILED;
+            goto cleanup;
+        }
+        st = p521_scalar_add(ctx, &z_acc, &z_acc, &z_i);
+        if (st != P521_OK) goto cleanup;
 
         if (pub_shares) {
             const p521_frost_pub_share_t *ps = NULL;
@@ -1179,28 +1275,94 @@ p521_status_t p521_frost_aggregate(p521_ctx_t *ctx,
                 st = P521_ERR_INVALID_ARG;
                 goto cleanup;
             }
-            st = p521_frost_verify_share(ctx, &sig_shares[i], ps, group_pubkey,
-                                         commitments, n_commitments, msg, msg_len);
-            if (st != P521_OK) goto cleanup;
-        }
+            if (p521_point_from_compressed(ctx, Yi_pts[i], ps->public_share) != P521_OK) {
+                st = P521_ERR_VERIFY_FAILED;
+                goto cleanup;
+            }
 
-        st = p521_scalar_from_bytes(ctx, &z_i, sig_shares[i].share);
-        if (st != P521_OK) goto cleanup;
-        st = p521_scalar_add(ctx, &z_acc, &z_acc, &z_i);
-        if (st != P521_OK) goto cleanup;
+            p521_scalar_t w_i, lambda_i, tmp;
+            if (i == 0) {
+                p521_scalar_from_u64(&w_i, 1);
+            } else {
+                p521_scalar_from_wide_bytes(ctx, &w_i, w_stream + (i - 1U) * 32U, 32U);
+                if (p521_scalar_is_zero(&w_i)) p521_scalar_from_u64(&w_i, 1);
+            }
+
+            /* g_sum += w_i * z_i */
+            p521_scalar_mul(ctx, &tmp, &w_i, &z_i);
+            p521_scalar_add(ctx, &g_sum, &g_sum, &tmp);
+
+            /* D and E scalars: (+w_i or -w_i) and (+w_i*rho or -w_i*rho) */
+            p521_scalar_t w_r = w_i;
+            if (sess.r_odd) p521_scalar_neg(ctx, &w_r, &w_r);
+            msm_s[3U * i] = w_r;
+            msm_p[3U * i] = sess.Di[s_idx];
+
+            p521_scalar_mul(ctx, &msm_s[3U * i + 1U], &w_r, &sess.rhos[s_idx]);
+            msm_p[3U * i + 1U] = sess.Ei[s_idx];
+
+            /* Y scalar: (+/- w_i * lambda_i * c) */
+            st = compute_lagrange(ctx, &lambda_i, sig_shares[i].id, sess.sorted, sess.n);
+            if (st != P521_OK) goto cleanup;
+            p521_scalar_mul(ctx, &tmp, &w_i, &lambda_i);
+            p521_scalar_mul(ctx, &tmp, &tmp, &sess.c);
+            if (group_pubkey[0] == 0x03U) {
+                p521_scalar_neg(ctx, &tmp, &tmp);
+            }
+            msm_s[3U * i + 2U] = tmp;
+            msm_p[3U * i + 2U] = Yi_pts[i];
+        }
     }
 
-    memcpy(sig_out, R_x, P521_XONLY_PUBKEY_SIZE);
-    st = p521_scalar_to_bytes(ctx, sig_out + P521_XONLY_PUBKEY_SIZE, &z_acc);
-    if (st != P521_OK) goto cleanup;
+    if (pub_shares) {
+        p521_scalar_neg(ctx, &g_sum, &g_sum);
+        st = p521_point_msm(ctx, R_chk, &g_sum, n_msm, msm_s, msm_p);
+        if (st != P521_OK) goto cleanup;
+        if (!p521_point_is_infinity(ctx, R_chk)) {
+            st = P521_ERR_VERIFY_FAILED;
+            goto cleanup;
+        }
+    }
 
-    /* Final sanity verification against BIP340 Schnorr verify */
-    st = p521_schnorr_verify(ctx, sig_out, msg, msg_len, group_pubkey + 1);
+    /* Final aggregate verification using already-computed sess.c and sess.R_x */
+    if (p521_point_from_xonly(ctx, Y_even, group_pubkey + 1) != P521_OK ||
+        p521_scalar_neg(ctx, &neg_c, &sess.c) != P521_OK ||
+        p521_point_mul_add(ctx, R_chk, &z_acc, &neg_c, Y_even) != P521_OK) {
+        st = P521_ERR_VERIFY_FAILED;
+        goto cleanup;
+    }
+    uint8_t calc_rx[P521_XONLY_PUBKEY_SIZE];
+    int chk_odd = 0;
+    if (p521_point_is_infinity(ctx, R_chk) ||
+        p521_point_to_xonly(ctx, calc_rx, &chk_odd, R_chk) != P521_OK ||
+        chk_odd ||
+        p521_backend_ct_memcmp(calc_rx, sess.R_x, P521_XONLY_PUBKEY_SIZE) != 0) {
+        st = P521_ERR_VERIFY_FAILED;
+        goto cleanup;
+    }
+
+    memcpy(sig_out, sess.R_x, P521_XONLY_PUBKEY_SIZE);
+    st = p521_scalar_to_bytes(ctx, sig_out + P521_XONLY_PUBKEY_SIZE, &z_acc);
 
 cleanup:
-    free(sorted);
-    p521_scalar_clear(&c);
+    if (st != P521_OK) {
+        p521_backend_memzero(sig_out, P521_SIG_SIZE);
+    }
+    frost_session_cleanup(&sess);
+    p521_point_free(Y_even);
+    p521_point_free(R_chk);
+    if (Yi_pts) {
+        for (size_t i = 0; i < n_shares; ++i) p521_point_free(Yi_pts[i]);
+        free(Yi_pts);
+    }
+    free(msm_s);
+    free(msm_p);
+    if (w_stream) {
+        p521_backend_memzero(w_stream, (n_shares - 1U) * 32U);
+        free(w_stream);
+    }
     p521_scalar_clear(&z_acc);
     p521_scalar_clear(&z_i);
+    p521_scalar_clear(&neg_c);
     return st;
 }

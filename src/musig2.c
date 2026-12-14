@@ -1,5 +1,6 @@
 #include "backend.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 #define P521_MUSIG_SECNONCE_MAGIC 0x4D555332U /* "MUS2" */
@@ -35,35 +36,43 @@ p521_status_t p521_musig_keyagg(p521_ctx_t *ctx,
                                 uint8_t xonly_agg_pk[P521_XONLY_PUBKEY_SIZE],
                                 const uint8_t *const *pubkeys,
                                 size_t n_pubkeys) {
-    if (!ctx || !keyagg || !pubkeys || n_pubkeys == 0) {
+    if (!ctx || !keyagg || !pubkeys || n_pubkeys == 0 ||
+        n_pubkeys > SIZE_MAX / sizeof(p521_scalar_t)) {
         return P521_ERR_INVALID_ARG;
+    }
+    for (size_t i = 0; i < n_pubkeys; ++i) {
+        if (!pubkeys[i]) return P521_ERR_INVALID_ARG;
     }
 
     p521_status_t st = P521_ERR_BACKEND;
     p521_tagged_ctx_t *hl = NULL;
     p521_point_t *Q = p521_point_new(ctx);
-    p521_point_t *P = p521_point_new(ctx);
-    p521_point_t *term = p521_point_new(ctx);
-    p521_scalar_t a, one, zero;
-    memset(&a, 0, sizeof(a));
+    p521_point_t **pts = calloc(n_pubkeys, sizeof(*pts));
+    p521_scalar_t *coefs = calloc(n_pubkeys, sizeof(*coefs));
+    p521_scalar_t one, zero;
     memset(&one, 0, sizeof(one));
     memset(&zero, 0, sizeof(zero));
 
-    if (!Q || !P || !term) {
+    if (!Q || !pts || !coefs) {
         st = P521_ERR_ALLOC;
         goto cleanup;
+    }
+    for (size_t i = 0; i < n_pubkeys; ++i) {
+        pts[i] = p521_point_new(ctx);
+        if (!pts[i]) {
+            st = P521_ERR_ALLOC;
+            goto cleanup;
+        }
     }
 
     memset(keyagg, 0, sizeof(*keyagg));
 
-    /* Compute L = H("P521/KeyAgg list", pk_0 || ... || pk_{u-1}) and find pk2 */
+    /* Decompress every pubkey once, compute L = H("P521/KeyAgg list", pks), and find pk2 */
     hl = p521_tagged_new("P521/KeyAgg list");
     if (!hl) { st = P521_ERR_ALLOC; goto cleanup; }
 
     for (size_t i = 0; i < n_pubkeys; ++i) {
-        if (!pubkeys[i]) { st = P521_ERR_INVALID_ARG; goto cleanup; }
-        /* Validate every pubkey upfront */
-        if (p521_point_from_compressed(ctx, P, pubkeys[i]) != P521_OK) {
+        if (p521_point_from_compressed(ctx, pts[i], pubkeys[i]) != P521_OK) {
             st = P521_ERR_INVALID_POINT;
             goto cleanup;
         }
@@ -80,21 +89,14 @@ p521_status_t p521_musig_keyagg(p521_ctx_t *ctx,
     hl = NULL;
     if (st != P521_OK) goto cleanup;
 
-    /* Aggregate Q = sum a_i * P_i */
-    st = p521_point_set_infinity(ctx, Q);
-    if (st != P521_OK) goto cleanup;
-
+    /* Aggregate Q = sum a_i * P_i via MSM */
     for (size_t i = 0; i < n_pubkeys; ++i) {
-        st = p521_point_from_compressed(ctx, P, pubkeys[i]);
-        if (st != P521_OK) goto cleanup;
-        st = musig_keyagg_coef(ctx, &a, keyagg->keyagg_list_hash,
+        st = musig_keyagg_coef(ctx, &coefs[i], keyagg->keyagg_list_hash,
                                keyagg->pk2, keyagg->has_pk2, pubkeys[i]);
         if (st != P521_OK) goto cleanup;
-        st = p521_point_mul(ctx, term, &a, P);
-        if (st != P521_OK) goto cleanup;
-        st = p521_point_add(ctx, Q, Q, term);
-        if (st != P521_OK) goto cleanup;
     }
+    st = p521_point_msm(ctx, Q, NULL, n_pubkeys, coefs, pts);
+    if (st != P521_OK) goto cleanup;
 
     if (p521_point_is_infinity(ctx, Q)) {
         st = P521_ERR_INVALID_POINT;
@@ -116,11 +118,21 @@ p521_status_t p521_musig_keyagg(p521_ctx_t *ctx,
     st = P521_OK;
 
 cleanup:
+    if (st != P521_OK) {
+        p521_backend_memzero(keyagg, sizeof(*keyagg));
+    }
     p521_tagged_free(hl);
     p521_point_free(Q);
-    p521_point_free(P);
-    p521_point_free(term);
-    p521_scalar_clear(&a);
+    if (pts) {
+        for (size_t i = 0; i < n_pubkeys; ++i) {
+            p521_point_free(pts[i]);
+        }
+        free(pts);
+    }
+    if (coefs) {
+        p521_backend_memzero(coefs, n_pubkeys * sizeof(*coefs));
+        free(coefs);
+    }
     return st;
 }
 
@@ -674,15 +686,14 @@ p521_status_t p521_musig_partial_sig_verify(p521_ctx_t *ctx,
     memset(&a, 0, sizeof(a));
     memset(&gacc, 0, sizeof(gacc));
     memset(&coef, 0, sizeof(coef));
-    p521_point_t *R1   = p521_point_new(ctx);
-    p521_point_t *R2   = p521_point_new(ctx);
-    p521_point_t *Ri   = p521_point_new(ctx);
-    p521_point_t *Pi   = p521_point_new(ctx);
-    p521_point_t *lhs  = p521_point_new(ctx);
-    p521_point_t *rhs  = p521_point_new(ctx);
+    p521_point_t *R1  = p521_point_new(ctx);
+    p521_point_t *R2  = p521_point_new(ctx);
+    p521_point_t *Ri  = p521_point_new(ctx);
+    p521_point_t *Pi  = p521_point_new(ctx);
+    p521_point_t *lhs = p521_point_new(ctx);
     p521_point_t *term = p521_point_new(ctx);
 
-    if (!R1 || !R2 || !Ri || !Pi || !lhs || !rhs || !term) {
+    if (!R1 || !R2 || !Ri || !Pi || !lhs || !term) {
         st = P521_ERR_ALLOC;
         goto cleanup;
     }
@@ -728,15 +739,14 @@ p521_status_t p521_musig_partial_sig_verify(p521_ctx_t *ctx,
         goto cleanup;
     }
 
-    /* Check s*G == Ri + coef*Pi */
-    if (p521_point_mul_gen(ctx, lhs, &s) != P521_OK ||
-        p521_point_mul(ctx, term, &coef, Pi) != P521_OK ||
-        p521_point_add(ctx, rhs, Ri, term) != P521_OK) {
+    /* Check s*G + (-coef)*Pi == Ri via Shamir's trick */
+    if (p521_scalar_neg(ctx, &coef, &coef) != P521_OK ||
+        p521_point_mul_add(ctx, lhs, &s, &coef, Pi) != P521_OK) {
         st = P521_ERR_BACKEND;
         goto cleanup;
     }
 
-    st = p521_point_equal(ctx, lhs, rhs) ? P521_OK : P521_ERR_VERIFY_FAILED;
+    st = p521_point_equal(ctx, lhs, Ri) ? P521_OK : P521_ERR_VERIFY_FAILED;
 
 cleanup:
     p521_scalar_clear(&s);
@@ -750,7 +760,6 @@ cleanup:
     p521_point_free(Ri);
     p521_point_free(Pi);
     p521_point_free(lhs);
-    p521_point_free(rhs);
     p521_point_free(term);
     return st;
 }
