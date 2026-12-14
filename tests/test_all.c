@@ -420,15 +420,25 @@ static void test_keys_and_points(p521_ctx_t *ctx) {
             }
         }
 
-        /* Jacobian special-case branches in mul_add: doubling (H==0,R==0), inverse (H==0,R!=0), unit, inf */
-        p521_scalar_t s_rand, neg_s, two_s;
+        /* Jacobian mul_add edge cases: equal-point doubling (H==0,R==0), inverse cancellation, unit, inf */
+        p521_scalar_t s_rand, neg_s, two_s, sc_two, sc_four;
         CHECK(p521_scalar_random(ctx, &s_rand) == P521_OK);
         CHECK(p521_scalar_neg(ctx, &neg_s, &s_rand) == P521_OK);
         CHECK(p521_scalar_add(ctx, &two_s, &s_rand, &s_rand) == P521_OK);
+        CHECK(p521_scalar_from_u64(&sc_two, 2) == P521_OK);
+        CHECK(p521_scalar_from_u64(&sc_four, 4) == P521_OK);
 
         CHECK(p521_point_mul_add(ctx, R1, &s_rand, &s_rand, G_pt) == P521_OK);
         CHECK(p521_point_mul_gen(ctx, R2, &two_s) == P521_OK);
         CHECK(p521_point_equal(ctx, R1, R2) == 1);
+
+        /* Direct H==0 doubling inside Strauss loop: 2*G + 2*G == 4*G, and 2*G + 2*(-G) == O */
+        CHECK(p521_point_mul_add(ctx, R1, &sc_two, &sc_two, G_pt) == P521_OK);
+        CHECK(p521_point_mul_gen(ctx, R2, &sc_four) == P521_OK);
+        CHECK(p521_point_equal(ctx, R1, R2) == 1);
+
+        CHECK(p521_point_mul_add(ctx, R1, &sc_two, &sc_two, neg_G) == P521_OK);
+        CHECK(p521_point_is_infinity(ctx, R1) == 1);
 
         CHECK(p521_point_mul_add(ctx, R1, &s_rand, &neg_s, G_pt) == P521_OK);
         CHECK(p521_point_is_infinity(ctx, R1) == 1);
@@ -449,6 +459,32 @@ static void test_keys_and_points(p521_ctx_t *ctx) {
 
         CHECK(p521_point_mul_add(ctx, R1, &sc_zero, &sc_zero, G_pt) == P521_OK);
         CHECK(p521_point_is_infinity(ctx, R1) == 1);
+
+        /* Pippenger bucket-level cancellation to infinity & equal-point doubling (n_terms = 40 > 36) */
+        {
+            p521_scalar_t cancel_s[40];
+            p521_point_t *cancel_p[40];
+            for (size_t i = 0; i < 20; ++i) {
+                cancel_s[2U * i] = s_rand;
+                cancel_s[2U * i + 1U] = s_rand;
+                cancel_p[2U * i] = G_pt;
+                cancel_p[2U * i + 1U] = neg_G;
+            }
+            CHECK(p521_point_msm(ctx, R1, NULL, 40U, cancel_s, cancel_p) == P521_OK);
+            CHECK(p521_point_is_infinity(ctx, R1) == 1);
+
+            /* All 40 terms identical: forces bucket doubling in every window */
+            for (size_t i = 0; i < 40; ++i) {
+                cancel_s[i] = s_rand;
+                cancel_p[i] = G_pt;
+            }
+            p521_scalar_t sc_40, exp_s;
+            CHECK(p521_scalar_from_u64(&sc_40, 40) == P521_OK);
+            CHECK(p521_scalar_mul(ctx, &exp_s, &sc_40, &s_rand) == P521_OK);
+            CHECK(p521_point_msm(ctx, R1, NULL, 40U, cancel_s, cancel_p) == P521_OK);
+            CHECK(p521_point_mul_gen(ctx, R2, &exp_s) == P521_OK);
+            CHECK(p521_point_equal(ctx, R1, R2) == 1);
+        }
 
         /* Direct verify_xonly_even checks: even-Y, odd-Y (reject), wrong-X (reject), inf, non-canonical */
         uint8_t gx[P521_XONLY_PUBKEY_SIZE], rx[P521_XONLY_PUBKEY_SIZE];

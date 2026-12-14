@@ -706,7 +706,7 @@ void p521_frost_dkg_r1_pkg_free(p521_frost_dkg_r1_pkg_t *pkg) {
  *  3. Verifies that `secret->id` is present in `r1_pkgs` AND that its commitments
  *     match `secret->coeffs * G` bit-for-bit (preventing MitM self-package replacement).
  */
-static void dkg_free_r1_pts(p521_point_t **pts, size_t count) {
+static void dkg_free_pts(p521_point_t **pts, size_t count) {
     if (!pts) return;
     for (size_t i = 0; i < count; ++i) {
         p521_point_free(pts[i]);
@@ -718,8 +718,10 @@ static p521_status_t dkg_validate_r1_set(p521_ctx_t *ctx,
                                          const p521_frost_dkg_secret_t *secret,
                                          const p521_frost_dkg_r1_pkg_t *r1_pkgs,
                                          size_t n_r1,
-                                         p521_point_t ***r1_pts_out) {
-    if (r1_pts_out) *r1_pts_out = NULL;
+                                         p521_point_t ***c_sum_out,
+                                         p521_point_t ***vss_eval_out) {
+    if (c_sum_out) *c_sum_out = NULL;
+    if (vss_eval_out) *vss_eval_out = NULL;
     if (!ctx || !secret || !secret->coeffs || !r1_pkgs ||
         secret->id == 0 || secret->threshold == 0 ||
         secret->threshold > secret->max_signers ||
@@ -753,63 +755,81 @@ static p521_status_t dkg_validate_r1_set(p521_ctx_t *ctx,
     }
     free(r1_ids);
 
-    size_t total_pts = 0;
-    p521_point_t **r1_pts = NULL;
-    if (r1_pts_out) {
-        if (n_r1 > SIZE_MAX / (size_t)secret->threshold) {
-            return P521_ERR_INVALID_ARG;
+    int collect = (c_sum_out != NULL && vss_eval_out != NULL);
+    p521_point_t **row_pts = NULL;
+    p521_point_t **c_sum = NULL;
+    p521_point_t **vss_eval = NULL;
+    p521_point_t *Ck = NULL;
+    p521_scalar_t ak;
+    memset(&ak, 0, sizeof(ak));
+    p521_status_t st = P521_OK;
+
+    if (collect) {
+        /* Stream commitments with O(n + t) memory: reuse row_pts[t] across all n participants. */
+        row_pts = calloc(secret->threshold, sizeof(*row_pts));
+        c_sum = calloc(secret->threshold, sizeof(*c_sum));
+        vss_eval = calloc(n_r1, sizeof(*vss_eval));
+        if (!row_pts || !c_sum || !vss_eval) {
+            st = P521_ERR_ALLOC;
+            goto cleanup;
         }
-        total_pts = n_r1 * (size_t)secret->threshold;
-        r1_pts = calloc(total_pts, sizeof(*r1_pts));
-        if (!r1_pts) return P521_ERR_ALLOC;
-        for (size_t p = 0; p < total_pts; ++p) {
-            r1_pts[p] = p521_point_new(ctx);
-            if (!r1_pts[p]) {
-                dkg_free_r1_pts(r1_pts, total_pts);
-                return P521_ERR_ALLOC;
+        for (uint32_t k = 0; k < secret->threshold; ++k) {
+            row_pts[k] = p521_point_new(ctx);
+            c_sum[k] = p521_point_new(ctx);
+            if (!row_pts[k] || !c_sum[k] || p521_point_set_infinity(ctx, c_sum[k]) != P521_OK) {
+                st = P521_ERR_ALLOC;
+                goto cleanup;
+            }
+        }
+        for (size_t i = 0; i < n_r1; ++i) {
+            vss_eval[i] = p521_point_new(ctx);
+            if (!vss_eval[i]) {
+                st = P521_ERR_ALLOC;
+                goto cleanup;
             }
         }
     }
 
     for (size_t i = 0; i < n_r1; ++i) {
-        p521_point_t *c0_dst = r1_pts ? r1_pts[i * (size_t)secret->threshold] : NULL;
-        p521_status_t st = dkg_verify_pop(ctx, &r1_pkgs[i], c0_dst);
-        if (st != P521_OK) {
-            dkg_free_r1_pts(r1_pts, total_pts);
-            return st;
-        }
+        p521_point_t *c0_dst = collect ? row_pts[0] : NULL;
+        st = dkg_verify_pop(ctx, &r1_pkgs[i], c0_dst);
+        if (st != P521_OK) goto cleanup;
 
         /* k = 0 was validated in dkg_verify_pop; validate k = 1 .. threshold - 1 */
         for (uint32_t k = 1; k < r1_pkgs[i].threshold; ++k) {
-            if (r1_pts) {
-                st = p521_point_from_compressed(
-                    ctx, r1_pts[i * (size_t)secret->threshold + (size_t)k],
-                    r1_pkgs[i].commitments[k]);
+            if (collect) {
+                st = p521_point_from_compressed(ctx, row_pts[k], r1_pkgs[i].commitments[k]);
             } else {
                 st = p521_pubkey_verify(ctx, r1_pkgs[i].commitments[k]);
             }
-            if (st != P521_OK) {
-                dkg_free_r1_pts(r1_pts, total_pts);
-                return st;
+            if (st != P521_OK) goto cleanup;
+        }
+
+        if (collect) {
+            for (uint32_t k = 0; k < secret->threshold; ++k) {
+                st = p521_point_add(ctx, c_sum[k], c_sum[k], row_pts[k]);
+                if (st != P521_OK) goto cleanup;
+            }
+            if (r1_pkgs[i].id != secret->id) {
+                st = eval_vss_points(ctx, vss_eval[i], row_pts,
+                                     r1_pkgs[i].threshold, secret->id);
+                if (st != P521_OK) goto cleanup;
             }
         }
     }
 
     if (self_idx == n_r1) {
-        dkg_free_r1_pts(r1_pts, total_pts);
-        return P521_ERR_INVALID_ARG;
+        st = P521_ERR_INVALID_ARG;
+        goto cleanup;
     }
 
     /* Verify our own Round 1 package commitments match secret->coeffs */
-    p521_scalar_t ak;
-    memset(&ak, 0, sizeof(ak));
-    p521_point_t *Ck = p521_point_new(ctx);
+    Ck = p521_point_new(ctx);
     if (!Ck) {
-        dkg_free_r1_pts(r1_pts, total_pts);
-        return P521_ERR_ALLOC;
+        st = P521_ERR_ALLOC;
+        goto cleanup;
     }
 
-    p521_status_t st = P521_OK;
     uint8_t expected_comp[P521_PUBKEY_SIZE];
     for (uint32_t k = 0; k < secret->threshold; ++k) {
         const uint8_t *cbytes = secret->coeffs + (size_t)k * P521_SCALAR_SIZE;
@@ -820,29 +840,26 @@ static p521_status_t dkg_validate_r1_set(p521_ctx_t *ctx,
         }
         st = p521_point_mul_gen(ctx, Ck, &ak);
         if (st != P521_OK) break;
-        if (r1_pts) {
-            if (!p521_point_equal(ctx, Ck, r1_pts[self_idx * (size_t)secret->threshold + (size_t)k])) {
-                st = P521_ERR_VERIFY_FAILED;
-                break;
-            }
-        } else {
-            st = p521_point_to_compressed(ctx, expected_comp, Ck);
-            if (st != P521_OK) break;
-            if (p521_backend_ct_memcmp(expected_comp,
-                                       r1_pkgs[self_idx].commitments[k],
-                                       P521_PUBKEY_SIZE) != 0) {
-                st = P521_ERR_VERIFY_FAILED;
-                break;
-            }
+        st = p521_point_to_compressed(ctx, expected_comp, Ck);
+        if (st != P521_OK) break;
+        if (p521_backend_ct_memcmp(expected_comp,
+                                   r1_pkgs[self_idx].commitments[k],
+                                   P521_PUBKEY_SIZE) != 0) {
+            st = P521_ERR_VERIFY_FAILED;
+            break;
         }
     }
 
+cleanup:
     p521_scalar_clear(&ak);
     p521_point_free(Ck);
-    if (st == P521_OK && r1_pts_out) {
-        *r1_pts_out = r1_pts;
+    dkg_free_pts(row_pts, secret->threshold);
+    if (st == P521_OK && collect) {
+        *c_sum_out = c_sum;
+        *vss_eval_out = vss_eval;
     } else {
-        dkg_free_r1_pts(r1_pts, total_pts);
+        dkg_free_pts(c_sum, secret->threshold);
+        dkg_free_pts(vss_eval, n_r1);
     }
     return st;
 }
@@ -854,7 +871,7 @@ p521_status_t p521_frost_dkg_round2(p521_ctx_t *ctx,
                                     p521_frost_dkg_r2_pkg_t *r2_out) {
     if (!r2_out) return P521_ERR_INVALID_ARG;
 
-    p521_status_t st = dkg_validate_r1_set(ctx, secret, r1_pkgs, n_r1, NULL);
+    p521_status_t st = dkg_validate_r1_set(ctx, secret, r1_pkgs, n_r1, NULL, NULL);
     if (st != P521_OK) return st;
 
     memset(r2_out, 0, n_r1 * sizeof(*r2_out));
@@ -889,25 +906,28 @@ p521_status_t p521_frost_dkg_finalize(p521_ctx_t *ctx,
                                       p521_frost_pub_share_t *pub_shares_out) {
     if (!r2_received || !key_share_out) return P521_ERR_INVALID_ARG;
 
-    p521_point_t **r1_pts = NULL;
-    p521_status_t st = dkg_validate_r1_set(ctx, secret, r1_pkgs, n_r1, &r1_pts);
+    p521_point_t **c_sum = NULL;
+    p521_point_t **vss_eval = NULL;
+    p521_status_t st = dkg_validate_r1_set(ctx, secret, r1_pkgs, n_r1, &c_sum, &vss_eval);
     if (st != P521_OK) return st;
-    size_t total_r1_pts = n_r1 * (size_t)secret->threshold;
     if (n_r2 != secret->max_signers) {
-        dkg_free_r1_pts(r1_pts, total_r1_pts);
+        dkg_free_pts(c_sum, secret->threshold);
+        dkg_free_pts(vss_eval, n_r1);
         return P521_ERR_INVALID_ARG;
     }
 
     /* Reject malformed or duplicate sender_ids in r2_received in O(n log n) */
     id_idx_pair_t *r2_map = calloc(n_r2, sizeof(*r2_map));
     if (!r2_map) {
-        dkg_free_r1_pts(r1_pts, total_r1_pts);
+        dkg_free_pts(c_sum, secret->threshold);
+        dkg_free_pts(vss_eval, n_r1);
         return P521_ERR_ALLOC;
     }
     for (size_t j = 0; j < n_r2; ++j) {
         if (r2_received[j].sender_id == 0 || r2_received[j].receiver_id != secret->id) {
             free(r2_map);
-            dkg_free_r1_pts(r1_pts, total_r1_pts);
+            dkg_free_pts(c_sum, secret->threshold);
+            dkg_free_pts(vss_eval, n_r1);
             return P521_ERR_INVALID_ARG;
         }
         r2_map[j].id = r2_received[j].sender_id;
@@ -917,7 +937,8 @@ p521_status_t p521_frost_dkg_finalize(p521_ctx_t *ctx,
     for (size_t j = 1; j < n_r2; ++j) {
         if (r2_map[j].id == r2_map[j - 1U].id) {
             free(r2_map);
-            dkg_free_r1_pts(r1_pts, total_r1_pts);
+            dkg_free_pts(c_sum, secret->threshold);
+            dkg_free_pts(vss_eval, n_r1);
             return P521_ERR_DUPLICATE_ID;
         }
     }
@@ -928,12 +949,10 @@ p521_status_t p521_frost_dkg_finalize(p521_ctx_t *ctx,
     memset(&s_self, 0, sizeof(s_self));
     p521_point_t *Y   = p521_point_new(ctx);
     p521_point_t *lhs = p521_point_new(ctx);
-    p521_point_t *rhs = p521_point_new(ctx);
     p521_point_t *Yi  = p521_point_new(ctx);
-    p521_point_t **c_sum = NULL;
     uint8_t self_share_bytes[P521_SCALAR_SIZE];
 
-    if (!Y || !lhs || !rhs || !Yi) {
+    if (!Y || !lhs || !Yi) {
         st = P521_ERR_ALLOC;
         goto cleanup;
     }
@@ -943,28 +962,8 @@ p521_status_t p521_frost_dkg_finalize(p521_ctx_t *ctx,
         goto cleanup;
     }
 
-    c_sum = calloc(secret->threshold, sizeof(*c_sum));
-    if (!c_sum) {
-        st = P521_ERR_ALLOC;
-        goto cleanup;
-    }
-    for (uint32_t k = 0; k < secret->threshold; ++k) {
-        c_sum[k] = p521_point_new(ctx);
-        if (!c_sum[k] || p521_point_set_infinity(ctx, c_sum[k]) != P521_OK) {
-            st = P521_ERR_ALLOC;
-            goto cleanup;
-        }
-    }
-
-    /* Sum C_sum[k] = sum_i C_{i,k} and verify shares using already-decompressed r1_pts */
+    /* Verify each received Round 2 share against pre-evaluated vss_eval[i] */
     for (size_t i = 0; i < n_r1; ++i) {
-        p521_point_t **row_pts = &r1_pts[i * (size_t)secret->threshold];
-        for (uint32_t k = 0; k < secret->threshold; ++k) {
-            if ((st = p521_point_add(ctx, c_sum[k], c_sum[k], row_pts[k])) != P521_OK) {
-                goto cleanup;
-            }
-        }
-
         /* Find matching Round 2 share from r1_pkgs[i].id -> secret->id via binary search */
         size_t r2_idx = 0;
         if (!find_id_idx_sorted(r2_map, n_r2, r1_pkgs[i].id, &r2_idx)) {
@@ -987,12 +986,10 @@ p521_status_t p521_frost_dkg_finalize(p521_ctx_t *ctx,
             if (st != P521_OK) goto cleanup;
         } else {
             if ((st = p521_scalar_from_bytes(ctx, &s_ij, pkg->share)) != P521_OK ||
-                (st = p521_point_mul_gen(ctx, lhs, &s_ij)) != P521_OK ||
-                (st = eval_vss_points(ctx, rhs, row_pts,
-                                      r1_pkgs[i].threshold, secret->id)) != P521_OK) {
+                (st = p521_point_mul_gen(ctx, lhs, &s_ij)) != P521_OK) {
                 goto cleanup;
             }
-            if (!p521_point_equal(ctx, lhs, rhs)) {
+            if (!p521_point_equal(ctx, lhs, vss_eval[i])) {
                 st = P521_ERR_VERIFY_FAILED;
                 goto cleanup;
             }
@@ -1047,20 +1044,14 @@ cleanup:
         p521_backend_memzero(pub_shares_out, n_r1 * sizeof(*pub_shares_out));
     }
     free(r2_map);
-    dkg_free_r1_pts(r1_pts, total_r1_pts);
-    if (c_sum) {
-        for (uint32_t k = 0; k < secret->threshold; ++k) {
-            p521_point_free(c_sum[k]);
-        }
-        free(c_sum);
-    }
+    dkg_free_pts(c_sum, secret->threshold);
+    dkg_free_pts(vss_eval, n_r1);
     p521_backend_memzero(self_share_bytes, sizeof(self_share_bytes));
     p521_scalar_clear(&s_acc);
     p521_scalar_clear(&s_ij);
     p521_scalar_clear(&s_self);
     p521_point_free(Y);
     p521_point_free(lhs);
-    p521_point_free(rhs);
     p521_point_free(Yi);
     return st;
 }

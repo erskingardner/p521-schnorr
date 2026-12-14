@@ -114,7 +114,7 @@ p521_status_t  p521_point_add(p521_ctx_t *ctx, p521_point_t *r,
                               const p521_point_t *a, const p521_point_t *b);
 p521_status_t  p521_point_neg(p521_ctx_t *ctx, p521_point_t *r, const p521_point_t *a);
 
-/** Compute r = k * G in constant time (complete RCB projective 4-comb). */
+/** Compute r = k * G in constant time (complete RCB mixed-affine signed 5-bit comb). */
 p521_status_t  p521_point_mul_gen(p521_ctx_t *ctx, p521_point_t *r, const p521_scalar_t *k);
 
 /** Compute r = k * P in constant time (complete RCB projective 4-bit window). */
@@ -123,7 +123,8 @@ p521_status_t  p521_point_mul(p521_ctx_t *ctx, p521_point_t *r,
 
 /**
  * Compute r = g_scalar * G + p_scalar * P (either scalar may be NULL).
- * NOTE: Variable-time when p_scalar != NULL; use ONLY on public verification/aggregation inputs.
+ * NOTE: Always variable-time (for both g_scalar and p_scalar); use ONLY on
+ * public verification/aggregation inputs. Use p521_point_mul_gen for secrets.
  */
 p521_status_t  p521_point_mul_add(p521_ctx_t *ctx, p521_point_t *r,
                                   const p521_scalar_t *g_scalar,

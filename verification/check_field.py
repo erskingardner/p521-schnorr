@@ -81,10 +81,11 @@ def check_columns(source, square):
         # Products and intermediate sums are nonnegative, so the final sum bounds each.
         total = carry + sum(c * LAZY_LIMITS[i] * LAZY_LIMITS[j] for (i, j), c in actual.items())
         carry = total >> (57 if k == 8 else 58)
-        if total >= 2**128 or carry >= 2**128:
+        if total >= 2**128:
             raise ValueError(f"{name} column {k} exceeds the 128-bit accumulator width")
     # Final wrap splits 128-bit carry c into lo58 (added to r->d[0]) and shr58 (added to r->d[1]).
-    r0 = (RADIX - 1) + (carry & (RADIX - 1))
+    # Bound lo58(c) monotonically by RADIX - 1 (masking carry itself is non-monotone).
+    r0 = (RADIX - 1) + (RADIX - 1)
     r1 = (RADIX - 1) + (carry >> 58) + (r0 >> 58)
     if r0 >= 2**64 or (carry >> 58) >= 2**64 or r1 > NORM_LIMITS[1]:
         raise ValueError(f"{name} final wrap exceeds normalized limb bounds")

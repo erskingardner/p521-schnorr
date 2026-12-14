@@ -49,24 +49,52 @@ class Polynomial(dict):
         return Polynomial(result)
 
 
-def strip_vartime_guards(lines):
-    """Strip explicit special-case if (...) { ... return; } guards in variable-time Jacobian ops."""
+def strip_vartime_guards(lines, func_name):
+    """Strip explicit special-case if (...) { ... return; } guards in variable-time Jacobian ops.
+
+    Validates that every stripped block is an early-return special-case guard
+    (infinity/doubling/inverse) so normal-case arithmetic cannot be silently skipped.
+    """
+    allowed_guard_re = re.compile(
+        r"^(?:"
+        r"if \(fe521_is_zero_vartime_wr\(&[\w>-]+\)\) \{"
+        r"|\} else \{"
+        r"|\}"
+        r"|return;"
+        r"|\*r = \*p[12];"
+        r"|r->[XYZ] = (?:p[12]->[XY]|FE521_ONE);"
+        r"|fe521_sub2\(&rr, &S2, &(?:p1->Y|S1)\);"
+        r"|pt521_jac_dbl\(r, p1\);"
+        r"|pt521_jac_set_inf\(r\);"
+        r")$"
+    )
     out = []
     depth = 0
     in_guard = False
+    guard_lines = []
     for line in lines:
         if not in_guard:
             if line.startswith("if (fe521_is_zero_vartime_wr("):
                 in_guard = True
+                guard_lines = [line]
                 depth = line.count("{") - line.count("}")
+                if not allowed_guard_re.fullmatch(line):
+                    raise ValueError(f"Unexpected guard header in {func_name}: {line}")
                 if depth == 0:
-                    in_guard = False
+                    raise ValueError(f"Single-line guard without return in {func_name}: {line}")
                 continue
             out.append(line)
         else:
+            if not allowed_guard_re.fullmatch(line):
+                raise ValueError(f"Unexpected statement inside guard in {func_name}: {line}")
+            guard_lines.append(line)
             depth += line.count("{") - line.count("}")
             if depth <= 0:
+                if len(guard_lines) < 3 or guard_lines[-2] != "return;":
+                    raise ValueError(f"Guard block in {func_name} does not end with return;")
                 in_guard = False
+    if in_guard:
+        raise ValueError(f"Unterminated guard block in {func_name}")
     return out
 
 
@@ -75,7 +103,7 @@ def evaluate(source, func_name, first, second=None, allow_guards=False):
     lines = [line.strip() for line in function(source, func_name).splitlines()
              if line.strip()]
     if allow_guards:
-        lines = strip_vartime_guards(lines)
+        lines = strip_vartime_guards(lines, func_name)
     if not re.fullmatch(r"fe521_t [\w, ]+;", lines[0]) or lines[-3:] != [
             f"r->{c} = {c}3;" for c in "XYZ"]:
         raise ValueError(f"Unexpected declarations or outputs in {func_name}")

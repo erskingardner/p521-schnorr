@@ -11,11 +11,13 @@
 /* ============================================================================
  * Constant-Time 9-Limb Field Arithmetic mod p = 2^521 - 1 (NIST P-521)
  *
- * All point and secret scalar multiplications execute purely in branchless,
+ * All secret point and scalar multiplications execute purely in branchless,
  * constant-time 9-limb C11 arithmetic using complete Renes-Costello-Batina
- * projective formulas (ePrint 2015/1060). OpenSSL libcrypto is used ONLY for
- * CSPRNG (RAND_bytes), SHAKE256 (EVP_shake256), OPENSSL_cleanse, and
- * CRYPTO_memcmp -- zero OpenSSL BIGNUM or EC_POINT calls ever touch secrets.
+ * projective/mixed formulas (ePrint 2015/1060). Public verification and MSM
+ * entry points (mul_add, msm, mul_u32) use variable-time Jacobian (a = -3)
+ * arithmetic. OpenSSL libcrypto is used ONLY for CSPRNG (RAND_bytes),
+ * SHAKE256 (EVP_shake256), OPENSSL_cleanse, and CRYPTO_memcmp -- zero OpenSSL
+ * BIGNUM or EC_POINT calls ever touch secrets.
  * ============================================================================ */
 
 typedef struct {
@@ -1385,7 +1387,11 @@ static inline void pt521_cmov_proj_ct(pt521_proj_t *dst, const pt521_proj_t *src
     }
 }
 
-/* Constant-time signed 5-bit Booth recoding of 521-bit scalar k into 104 digits + top digit */
+/*
+ * Constant-time signed 5-bit Booth recoding of canonical scalar k (< n < 2^521)
+ * into 104 signed digits in [-15, 16] plus top digit in {0, 1, 2} at bit 520.
+ * Precondition: k->d[8] < 2^9 (always satisfied by canonical p521_scalar_t).
+ */
 static void scalar_recode_s5_ct(uint64_t mag[104], uint64_t neg_mask[104],
                                 uint64_t *top_out, const p521_scalar_t *k) {
     uint64_t carry = 0ULL;
@@ -1525,7 +1531,10 @@ static uint32_t scalar_extract_window(const p521_scalar_t *s, size_t bit_pos, un
     return (uint32_t)(val & ((1U << w) - 1U));
 }
 
-/* Variable-time width-w NAF recoding for public scalars (w in 4..8, max 522 digits) */
+/*
+ * Variable-time width-w NAF recoding for public canonical scalars (< n < 2^521).
+ * Supports w in [4, 8]; produces at most 522 signed digits in [-127, 127].
+ */
 static size_t scalar_to_wnaf(int8_t naf[522], const p521_scalar_t *s, unsigned int w) {
     uint64_t d[10];
     int top = -1;
@@ -1577,7 +1586,10 @@ static size_t scalar_to_wnaf(int8_t naf[522], const p521_scalar_t *s, unsigned i
     return pos;
 }
 
-/* Variable-time public k * G using the precomputed signed 5-bit affine comb in Jacobian */
+/*
+ * Variable-time public k * G using the precomputed signed 5-bit affine comb in Jacobian.
+ * Precondition: k is a canonical public scalar (< n < 2^521).
+ */
 static void mul_gen_vartime_jac(pt521_jac_t *out, const p521_ctx_t *ctx, const p521_scalar_t *k) {
     pt521_jac_set_inf(out);
     if (!k || p521_scalar_is_zero(k)) return;
@@ -1803,14 +1815,16 @@ static void pt521_proj_batch_to_aff(pt521_aff_t *aff_out,
     }
 }
 
-/* Interleaved Jacobian Strauss wNAF with batch-affine odd multiples for small n_terms */
+#define P521_MSM_STRAUSS_MAX 36U
+
+/* Interleaved Jacobian Strauss wNAF with batch-affine odd multiples for n_terms <= P521_MSM_STRAUSS_MAX */
 static p521_status_t msm_strauss_jac(p521_ctx_t *ctx, p521_point_t *r,
                                      const p521_scalar_t *g_scalar,
                                      size_t n_terms,
                                      const p521_scalar_t *scalars,
                                      p521_point_t *const *points) {
-    size_t active_idx[40];
-    size_t unit_idx[40];
+    size_t active_idx[P521_MSM_STRAUSS_MAX];
+    size_t unit_idx[P521_MSM_STRAUSS_MAX];
     size_t n_active = 0;
     size_t n_unit = 0;
 
@@ -1856,7 +1870,7 @@ static p521_status_t msm_strauss_jac(p521_ctx_t *ctx, p521_point_t *r,
     pt521_aff_t *aff_tbl = calloc(total_tbl, sizeof(*aff_tbl));
     fe521_t *pref = calloc(total_tbl, sizeof(*pref));
     int8_t *nafs = calloc(n_active * 522U, sizeof(*nafs));
-    size_t naf_len[40];
+    size_t naf_len[P521_MSM_STRAUSS_MAX];
 
     if (!jac_tbl || !aff_tbl || !pref || !nafs) {
         free(jac_tbl);
@@ -1974,7 +1988,7 @@ p521_status_t p521_point_msm(p521_ctx_t *ctx, p521_point_t *r,
     }
 
     /* Small-N crossover: interleaved Jacobian Strauss beats Pippenger bucket overhead */
-    if (n_terms <= 36U) {
+    if (n_terms <= P521_MSM_STRAUSS_MAX) {
         return msm_strauss_jac(ctx, r, g_scalar, n_terms, scalars, points);
     }
 
