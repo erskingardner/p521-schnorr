@@ -234,17 +234,227 @@ int p521_fe_is_canonical(p521_ctx_t *ctx, const uint8_t x[P521_XONLY_PUBKEY_SIZE
     return (top_bad == 0U) && (all_ff != 0xFFU);
 }
 
+/* ============================================================================
+ * Fast Mersenne Field Arithmetic mod p = 2^521 - 1 for Point Decompression
+ * ============================================================================ */
+
+typedef struct {
+    uint64_t d[9];
+} fe521_t;
+
+static const fe521_t FE521_B = {{
+    0xEF451FD46B503F00ULL,
+    0x3573DF883D2C34F1ULL,
+    0x1652C0BD3BB1BF07ULL,
+    0x56193951EC7E937BULL,
+    0xB8B489918EF109E1ULL,
+    0xA2DA725B99B315F3ULL,
+    0x929A21A0B68540EEULL,
+    0x953EB9618E1C9A1FULL,
+    0x0000000000000051ULL
+}};
+
+#if defined(__SIZEOF_INT128__) && !defined(P521_FORCE_PORTABLE_SCALAR)
+__extension__ typedef unsigned __int128 fe_u128_t;
+
+static inline void fe_mul_add(uint64_t a, uint64_t b, uint64_t add1, uint64_t add2,
+                              uint64_t *lo, uint64_t *hi) {
+    fe_u128_t p = (fe_u128_t)a * (fe_u128_t)b + (fe_u128_t)add1 + (fe_u128_t)add2;
+    *lo = (uint64_t)p;
+    *hi = (uint64_t)(p >> 64);
+}
+
+static inline uint64_t fe_add_carry(uint64_t a, uint64_t b, uint64_t cin, uint64_t *out) {
+    fe_u128_t s = (fe_u128_t)a + (fe_u128_t)b + (fe_u128_t)cin;
+    *out = (uint64_t)s;
+    return (uint64_t)(s >> 64);
+}
+#else
+static inline uint64_t fe_add_carry(uint64_t a, uint64_t b, uint64_t cin, uint64_t *out) {
+    uint64_t s1 = a + b;
+    uint64_t c1 = (s1 < a) ? 1ULL : 0ULL;
+    uint64_t s2 = s1 + cin;
+    uint64_t c2 = (s2 < s1) ? 1ULL : 0ULL;
+    *out = s2;
+    return c1 + c2;
+}
+
+static inline void fe_mul_add(uint64_t a, uint64_t b, uint64_t add1, uint64_t add2,
+                              uint64_t *lo, uint64_t *hi) {
+    uint64_t a_lo = (uint32_t)a, a_hi = a >> 32;
+    uint64_t b_lo = (uint32_t)b, b_hi = b >> 32;
+    uint64_t p0 = a_lo * b_lo;
+    uint64_t p1 = a_lo * b_hi;
+    uint64_t p2 = a_hi * b_lo;
+    uint64_t p3 = a_hi * b_hi;
+    uint64_t mid = (p0 >> 32) + (uint32_t)p1 + (uint32_t)p2;
+    uint64_t r_lo = (p0 & 0xFFFFFFFFULL) | (mid << 32);
+    uint64_t r_hi = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32);
+    r_hi += fe_add_carry(r_lo, add1, 0, &r_lo);
+    r_hi += fe_add_carry(r_lo, add2, 0, &r_lo);
+    *lo = r_lo;
+    *hi = r_hi;
+}
+#endif
+
+static void fe521_normalize(fe521_t *a) {
+    uint64_t c = a->d[8] >> 9;
+    a->d[8] &= 0x1FFULL;
+    for (size_t i = 0; i < 9; ++i) {
+        c = fe_add_carry(a->d[i], 0, c, &a->d[i]);
+    }
+    c = a->d[8] >> 9;
+    a->d[8] &= 0x1FFULL;
+    a->d[0] += c;
+
+    uint64_t all_ones = a->d[8] | ~0x1FFULL;
+    for (size_t i = 0; i < 8; ++i) {
+        all_ones &= a->d[i];
+    }
+    uint64_t not_p_mask = (all_ones == 0xFFFFFFFFFFFFFFFFULL) ? 0ULL : ~0ULL;
+    for (size_t i = 0; i < 9; ++i) {
+        a->d[i] &= not_p_mask;
+    }
+}
+
+static void fe521_add(fe521_t *r, const fe521_t *a, const fe521_t *b) {
+    uint64_t c = 0;
+    for (size_t i = 0; i < 9; ++i) {
+        c = fe_add_carry(a->d[i], b->d[i], c, &r->d[i]);
+    }
+    fe521_normalize(r);
+}
+
+static void fe521_neg(fe521_t *r, const fe521_t *a) {
+    for (size_t i = 0; i < 8; ++i) {
+        r->d[i] = ~a->d[i];
+    }
+    r->d[8] = (~a->d[8]) & 0x1FFULL;
+    fe521_normalize(r);
+}
+
+static void fe521_sub(fe521_t *r, const fe521_t *a, const fe521_t *b) {
+    fe521_t nb;
+    fe521_neg(&nb, b);
+    fe521_add(r, a, &nb);
+}
+
+static void fe521_mul(fe521_t *r, const fe521_t *a, const fe521_t *b) {
+    uint64_t prod[18];
+    memset(prod, 0, sizeof(prod));
+    for (size_t i = 0; i < 9; ++i) {
+        uint64_t carry = 0;
+        for (size_t j = 0; j < 9; ++j) {
+            fe_mul_add(a->d[i], b->d[j], prod[i + j], carry, &prod[i + j], &carry);
+        }
+        prod[i + 9] = carry;
+    }
+
+    uint64_t hi[9];
+    for (size_t j = 0; j < 8; ++j) {
+        hi[j] = (prod[j + 8] >> 9) | (prod[j + 9] << 55);
+    }
+    hi[8] = (prod[16] >> 9) | (prod[17] << 55);
+
+    uint64_t c = 0;
+    for (size_t i = 0; i < 8; ++i) {
+        c = fe_add_carry(prod[i], hi[i], c, &r->d[i]);
+    }
+    fe_add_carry(prod[8] & 0x1FFULL, hi[8], c, &r->d[8]);
+    fe521_normalize(r);
+}
+
+static void fe521_from_bytes(fe521_t *out, const uint8_t in[P521_XONLY_PUBKEY_SIZE]) {
+    for (size_t i = 0; i < 8; ++i) {
+        const uint8_t *b = in + (P521_XONLY_PUBKEY_SIZE - 8U * (i + 1U));
+        out->d[i] = ((uint64_t)b[0] << 56) | ((uint64_t)b[1] << 48) |
+                    ((uint64_t)b[2] << 40) | ((uint64_t)b[3] << 32) |
+                    ((uint64_t)b[4] << 24) | ((uint64_t)b[5] << 16) |
+                    ((uint64_t)b[6] << 8)  | ((uint64_t)b[7]);
+    }
+    out->d[8] = (((uint64_t)in[0] << 8) | (uint64_t)in[1]) & 0x1FFULL;
+}
+
+static void fe521_to_bytes(uint8_t out[P521_XONLY_PUBKEY_SIZE], const fe521_t *a) {
+    out[0] = (uint8_t)(a->d[8] >> 8);
+    out[1] = (uint8_t)(a->d[8]);
+    for (size_t i = 0; i < 8; ++i) {
+        uint8_t *b = out + (P521_XONLY_PUBKEY_SIZE - 8U * (i + 1U));
+        uint64_t v = a->d[i];
+        b[0] = (uint8_t)(v >> 56);
+        b[1] = (uint8_t)(v >> 48);
+        b[2] = (uint8_t)(v >> 40);
+        b[3] = (uint8_t)(v >> 32);
+        b[4] = (uint8_t)(v >> 24);
+        b[5] = (uint8_t)(v >> 16);
+        b[6] = (uint8_t)(v >> 8);
+        b[7] = (uint8_t)(v);
+    }
+}
+
+static int fe521_equal(const fe521_t *a, const fe521_t *b) {
+    uint64_t diff = 0;
+    for (size_t i = 0; i < 9; ++i) {
+        diff |= a->d[i] ^ b->d[i];
+    }
+    return diff == 0ULL;
+}
+
+static int fe521_is_zero(const fe521_t *a) {
+    uint64_t acc = 0;
+    for (size_t i = 0; i < 9; ++i) {
+        acc |= a->d[i];
+    }
+    return acc == 0ULL;
+}
+
 p521_status_t p521_point_from_compressed(p521_ctx_t *ctx, p521_point_t *out,
                                          const uint8_t in[P521_PUBKEY_SIZE]) {
     if (!ctx || !out || !in) return P521_ERR_INVALID_ARG;
     if (in[0] != 0x02U && in[0] != 0x03U) return P521_ERR_INVALID_POINT;
     if (!p521_fe_is_canonical(ctx, in + 1)) return P521_ERR_INVALID_POINT;
 
+    /*
+     * Fast Mersenne point decompression:
+     *   rhs = x^3 - 3*x + B (mod 2^521 - 1)
+     *   y   = rhs^((p + 1)/4) = rhs^(2^519) (mod 2^521 - 1) [519 squarings]
+     */
+    fe521_t x, x2, x3, three_x, rhs, y, y2;
+    fe521_from_bytes(&x, in + 1);
+    fe521_mul(&x2, &x, &x);
+    fe521_mul(&x3, &x2, &x);
+    fe521_add(&three_x, &x, &x);
+    fe521_add(&three_x, &three_x, &x);
+    fe521_sub(&rhs, &x3, &three_x);
+    fe521_add(&rhs, &rhs, &FE521_B);
+
+    y = rhs;
+    for (int i = 0; i < 519; ++i) {
+        fe521_mul(&y, &y, &y);
+    }
+    fe521_mul(&y2, &y, &y);
+    if (!fe521_equal(&y2, &rhs)) {
+        return P521_ERR_INVALID_POINT;
+    }
+
+    int want_odd = (in[0] == 0x03U) ? 1 : 0;
+    if (fe521_is_zero(&y) && want_odd) {
+        return P521_ERR_INVALID_POINT;
+    }
+    if ((int)(y.d[0] & 1ULL) != want_odd) {
+        fe521_neg(&y, &y);
+    }
+
+    uint8_t uncomp[1 + 2 * P521_XONLY_PUBKEY_SIZE];
+    uncomp[0] = 0x04U;
+    memcpy(uncomp + 1, in + 1, P521_XONLY_PUBKEY_SIZE);
+    fe521_to_bytes(uncomp + 1 + P521_XONLY_PUBKEY_SIZE, &y);
+
     BN_CTX *bn_ctx = BN_CTX_secure_new();
     if (!bn_ctx) return P521_ERR_ALLOC;
 
     ERR_set_mark();
-    int ok = EC_POINT_oct2point(ctx->group, out->pt, in, P521_PUBKEY_SIZE, bn_ctx);
+    int ok = EC_POINT_oct2point(ctx->group, out->pt, uncomp, sizeof(uncomp), bn_ctx);
     ERR_pop_to_mark();
     BN_CTX_free(bn_ctx);
 
@@ -509,22 +719,25 @@ p521_status_t p521_point_msm(p521_ctx_t *ctx, p521_point_t *r,
         return p521_point_set_infinity(ctx, r);
     }
 
-    unsigned int w = 3U;
-    if (n_terms >= 768U) {
+    unsigned int w = 4U;
+    if (n_terms >= 512U) {
         w = 7U;
-    } else if (n_terms >= 192U) {
+    } else if (n_terms >= 96U) {
         w = 6U;
-    } else if (n_terms >= 48U) {
+    } else if (n_terms >= 24U) {
         w = 5U;
-    } else if (n_terms >= 12U) {
-        w = 4U;
     }
 
-    size_t n_buckets = ((size_t)1U << w) - 1U;
-    size_t n_windows = (max_bits + w - 1U) / w;
+    /* Signed-digit Pippenger: digits in [-2^(w-1), +2^(w-1)] => only 2^(w-1) buckets */
+    uint32_t half = 1U << (w - 1U);
+    size_t n_buckets = (size_t)half;
+    size_t base_windows = (max_bits + w - 1U) / w;
+    size_t n_windows = base_windows + 1U;
 
     BN_CTX *bn_ctx = BN_CTX_secure_new();
     EC_POINT **buckets = calloc(n_buckets, sizeof(*buckets));
+    EC_POINT **neg_pts = calloc(n_terms, sizeof(*neg_pts));
+    int8_t *digits = calloc(n_terms * n_windows, sizeof(*digits));
     EC_POINT *acc = EC_POINT_new(ctx->group);
     EC_POINT *running = EC_POINT_new(ctx->group);
     EC_POINT *win_sum = EC_POINT_new(ctx->group);
@@ -532,7 +745,7 @@ p521_status_t p521_point_msm(p521_ctx_t *ctx, p521_point_t *r,
     BIGNUM *g_bn = NULL;
 
     p521_status_t st = P521_ERR_ALLOC;
-    if (!bn_ctx || !buckets || !acc || !running || !win_sum) {
+    if (!bn_ctx || !buckets || !neg_pts || !digits || !acc || !running || !win_sum) {
         goto cleanup;
     }
     for (size_t b = 0; b < n_buckets; ++b) {
@@ -547,13 +760,50 @@ p521_status_t p521_point_msm(p521_ctx_t *ctx, p521_point_t *r,
 
     st = P521_ERR_BACKEND;
     ERR_set_mark();
+
+    size_t top_active_win = 0;
+    for (size_t i = 0; i < n_terms; ++i) {
+        uint32_t carry = 0U;
+        int need_neg = 0;
+        int8_t *row = digits + i * n_windows;
+        for (size_t win = 0; win < base_windows; ++win) {
+            uint32_t raw = scalar_extract_window(&scalars[i], win * w, w) + carry;
+            if (raw > half) {
+                row[win] = (int8_t)((int32_t)raw - (int32_t)(1U << w));
+                carry = 1U;
+                if (row[win] < 0) need_neg = 1;
+            } else {
+                row[win] = (int8_t)raw;
+                carry = 0U;
+            }
+            if (row[win] != 0 && win > top_active_win) top_active_win = win;
+        }
+        row[base_windows] = (int8_t)carry;
+        if (carry != 0U && base_windows > top_active_win) top_active_win = base_windows;
+
+        if (need_neg) {
+            neg_pts[i] = EC_POINT_new(ctx->group);
+            if (!neg_pts[i]) {
+                st = P521_ERR_ALLOC;
+                ERR_pop_to_mark();
+                goto cleanup;
+            }
+            if (EC_POINT_copy(neg_pts[i], points[i]->pt) != 1 ||
+                EC_POINT_invert(ctx->group, neg_pts[i], bn_ctx) != 1) {
+                ERR_pop_to_mark();
+                goto cleanup;
+            }
+        }
+    }
+
     if (EC_POINT_set_to_infinity(ctx->group, acc) != 1) {
         ERR_pop_to_mark();
         goto cleanup;
     }
 
-    for (size_t win_rev = 0; win_rev < n_windows; ++win_rev) {
-        size_t win = n_windows - 1U - win_rev;
+    size_t active_windows = top_active_win + 1U;
+    for (size_t win_rev = 0; win_rev < active_windows; ++win_rev) {
+        size_t win = active_windows - 1U - win_rev;
         if (win_rev > 0) {
             for (unsigned int d = 0; d < w; ++d) {
                 if (EC_POINT_dbl(ctx->group, acc, acc, bn_ctx) != 1) {
@@ -570,12 +820,19 @@ p521_status_t p521_point_msm(p521_ctx_t *ctx, p521_point_t *r,
             }
         }
 
-        size_t bit_pos = win * w;
         for (size_t i = 0; i < n_terms; ++i) {
-            uint32_t digit = scalar_extract_window(&scalars[i], bit_pos, w);
-            if (digit != 0U) {
-                if (EC_POINT_add(ctx->group, buckets[digit - 1U],
-                                 buckets[digit - 1U], points[i]->pt, bn_ctx) != 1) {
+            int8_t d = digits[i * n_windows + win];
+            if (d > 0) {
+                size_t idx = (size_t)d - 1U;
+                if (EC_POINT_add(ctx->group, buckets[idx],
+                                 buckets[idx], points[i]->pt, bn_ctx) != 1) {
+                    ERR_pop_to_mark();
+                    goto cleanup;
+                }
+            } else if (d < 0) {
+                size_t idx = (size_t)(-d) - 1U;
+                if (EC_POINT_add(ctx->group, buckets[idx],
+                                 buckets[idx], neg_pts[i], bn_ctx) != 1) {
                     ERR_pop_to_mark();
                     goto cleanup;
                 }
@@ -625,6 +882,13 @@ p521_status_t p521_point_msm(p521_ctx_t *ctx, p521_point_t *r,
     ERR_pop_to_mark();
 
 cleanup:
+    free(digits);
+    if (neg_pts) {
+        for (size_t i = 0; i < n_terms; ++i) {
+            EC_POINT_clear_free(neg_pts[i]);
+        }
+        free(neg_pts);
+    }
     if (buckets) {
         for (size_t b = 0; b < n_buckets; ++b) {
             EC_POINT_clear_free(buckets[b]);

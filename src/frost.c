@@ -703,6 +703,7 @@ p521_status_t p521_frost_dkg_finalize(p521_ctx_t *ctx,
     p521_point_t *lhs = p521_point_new(ctx);
     p521_point_t *rhs = p521_point_new(ctx);
     p521_point_t *Yi  = p521_point_new(ctx);
+    p521_point_t **c_sum = NULL;
     uint8_t self_share_bytes[P521_SCALAR_SIZE];
 
     if (!Y || !C0 || !lhs || !rhs || !Yi) {
@@ -715,16 +716,16 @@ p521_status_t p521_frost_dkg_finalize(p521_ctx_t *ctx,
         goto cleanup;
     }
 
-    p521_point_t **c_sum = calloc(secret->threshold, sizeof(*c_sum));
+    c_sum = calloc(secret->threshold, sizeof(*c_sum));
     if (!c_sum) {
         st = P521_ERR_ALLOC;
-        goto cleanup_early;
+        goto cleanup;
     }
     for (uint32_t k = 0; k < secret->threshold; ++k) {
         c_sum[k] = p521_point_new(ctx);
         if (!c_sum[k] || p521_point_set_infinity(ctx, c_sum[k]) != P521_OK) {
             st = P521_ERR_ALLOC;
-            goto cleanup_early;
+            goto cleanup;
         }
     }
 
@@ -823,7 +824,6 @@ p521_status_t p521_frost_dkg_finalize(p521_ctx_t *ctx,
     st = P521_OK;
 
 cleanup:
-cleanup_early:
     if (c_sum) {
         for (uint32_t k = 0; k < secret->threshold; ++k) {
             p521_point_free(c_sum[k]);
