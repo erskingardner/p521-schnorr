@@ -4,8 +4,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define P521_SCHNORR_VERSION "0.2.0"
-#define P521_SCHNORR_ABI_VERSION 2
+#define P521_SCHNORR_VERSION "0.3.0"
+#define P521_SCHNORR_ABI_VERSION 3
 
 /* Keep C source names stable. ABI-incompatible objects must fail to link,
  * even when a caller only uses one entry point from the static archive. */
@@ -77,8 +77,8 @@ extern "C" {
 #define P521_XONLY_PUBKEY_SIZE    66  /* BIP340-style x-only public key (even y) */
 #define P521_PUBKEY_SIZE          67  /* SEC1 compressed public key (0x02/0x03 || x) */
 #define P521_SIG_SIZE             132 /* BIP340-style Schnorr signature (R.x || s) */
-#define P521_AUX_RAND_SIZE        64  /* 512-bit auxiliary randomness */
-#define P521_HASH_SIZE            64  /* 512-bit digest / tag hash */
+#define P521_AUX_RAND_SIZE        32  /* 256-bit auxiliary randomness (BIP340 / SHRINCSnet) */
+#define P521_HASH_SIZE            64  /* 512-bit SHA-512 digest / tag hash */
 
 #define P521_MUSIG_PUBNONCE_SIZE  134 /* compress(R1) || compress(R2) */
 #define P521_MUSIG_AGGNONCE_SIZE  134 /* compress(R1_agg) || compress(R2_agg) */
@@ -88,7 +88,7 @@ extern "C" {
 #define P521_BIP32_HARDENED_BIT   0x80000000U
 
 #define P521_FROST_MAX_PARTICIPANTS 65535U /* Upper bound on FROST group size */
-#define P521_FROST_PROFILE_ID 2U           /* P-521 FROST transcript, encoded as be32 */
+#define P521_FROST_PROFILE_ID 3U           /* P-521 FROST SHA-512 transcript, encoded as be32 */
 
 /* ============================================================================
  * Error Codes
@@ -195,10 +195,14 @@ p521_status_t p521_keypair_sec(p521_ctx_t *ctx,
                                const p521_keypair_t *keypair);
 
 /* ============================================================================
- * Tagged SHAKE256 Helpers
+ * Tagged SHA-512 Helpers
  * ============================================================================ */
 
-/** Compute BIP340-style tagged SHAKE256: SHAKE256(H(tag) || H(tag) || msg, out_len). */
+/**
+ * Compute BIP340-style tagged SHA-512:
+ *   SHA512(SHA512(tag) || SHA512(tag) || msg), truncated to `out_len` bytes.
+ * Requires 1 <= out_len <= P521_HASH_SIZE (64).
+ */
 p521_status_t p521_tagged_hash(const char *tag,
                                const uint8_t *msg, size_t msg_len,
                                uint8_t *out, size_t out_len);
@@ -210,7 +214,7 @@ p521_status_t p521_tagged_hash(const char *tag,
 /**
  * Sign an arbitrary-length message without verifying the result. All Schnorr
  * signers accept NULL msg for length zero and allow sig to overlap msg.
- * If aux_rand is NULL, 64 bytes of fresh CSPRNG randomness are generated.
+ * If aux_rand is NULL, 32 bytes of fresh CSPRNG randomness are generated.
  */
 p521_status_t p521_schnorr_sign(p521_ctx_t *ctx,
                                 uint8_t sig[P521_SIG_SIZE],
@@ -312,7 +316,7 @@ p521_status_t p521_keypair_xonly_tweak_add(p521_ctx_t *ctx,
 
 typedef struct {
     uint8_t Q[P521_PUBKEY_SIZE];         /* Current (possibly tweaked) aggregate pubkey */
-    uint8_t keyagg_list_hash[P521_HASH_SIZE]; /* L = H("P521/KeyAgg list", pks) */
+    uint8_t keyagg_list_hash[P521_HASH_SIZE]; /* L = H("P521Schnorr/KeyAgg list", pks) */
     uint8_t pk2[P521_PUBKEY_SIZE];       /* Second unique pubkey (or all zeros) */
     int has_pk2;
     uint8_t gacc[P521_SCALAR_SIZE];      /* Accumulated parity factor (1 or n-1) */
@@ -357,7 +361,7 @@ p521_status_t p521_musig_keyagg_tweak(p521_ctx_t *ctx,
 
 /**
  * Generate a MuSig2 secret/public nonce pair.
- * Always samples 64 bytes of fresh CSPRNG randomness; if `session_rand` is non-NULL,
+ * Always samples 32 bytes of fresh CSPRNG randomness; if `session_rand` is non-NULL,
  * it is mixed into the CSPRNG output as additional hedging entropy.
  * seckey, agg_pk, msg, extra_in: optional domain-binding inputs (may be NULL).
  * pubkey: signer's 67-byte compressed public key (required).
@@ -566,7 +570,7 @@ p521_status_t p521_frost_check_roster(const p521_frost_roster_t *roster);
  * Requires an agreed roster containing this signer and satisfying its threshold.
  * Checks the roster before drawing randomness. Round 2 requires the same
  * group key and signer IDs. Both outputs are cleared on failure.
- * Always samples 64 bytes of fresh CSPRNG randomness; if `aux_rand` is non-NULL,
+ * Always samples 32 bytes of fresh CSPRNG randomness; if `aux_rand` is non-NULL,
  * it is mixed into the CSPRNG output as additional hedging entropy.
  * SECURITY: Never copy or serialize `secnonce_out`.
  */

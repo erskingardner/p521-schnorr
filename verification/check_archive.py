@@ -44,6 +44,52 @@ def check_constants():
     if not n_inv62 or (int(n_inv62[1], 16) * ref.N) % (1 << 62) != 1:
         raise ValueError("C SG_N_INV62 differs from reference")
 
+    # Verify SHA-512 IV, K[80], and all 15 precomputed 128-byte tag midstates in src/hash.c
+    hash_src = (ROOT / "src/hash.c").read_text()
+    iv_m = re.search(r"SHA512_IV\[8\] = \{([^}]+)\};", hash_src)
+    k_m = re.search(r"SHA512_K\[80\] = \{([^}]+)\};", hash_src)
+    if not iv_m or not k_m:
+        raise ValueError("Cannot read SHA512_IV / SHA512_K from src/hash.c")
+    iv = [int(x.strip().removesuffix("ULL"), 16) for x in iv_m[1].split(",")]
+    ks = [int(x.strip().removesuffix("ULL"), 16) for x in k_m[1].split(",")]
+    if len(iv) != 8 or len(ks) != 80:
+        raise ValueError("Unexpected SHA512 constant array length")
+    mask64 = (1 << 64) - 1
+
+    def rotr(x, n):
+        return ((x >> n) | (x << (64 - n))) & mask64
+
+    def compress(state, block):
+        w = [int.from_bytes(block[8 * j : 8 * j + 8], "big") for j in range(16)]
+        for j in range(16, 80):
+            s0 = rotr(w[j - 15], 1) ^ rotr(w[j - 15], 8) ^ (w[j - 15] >> 7)
+            s1 = rotr(w[j - 2], 19) ^ rotr(w[j - 2], 61) ^ (w[j - 2] >> 6)
+            w.append((w[j - 16] + s0 + w[j - 7] + s1) & mask64)
+        a, b, c, d, e, f, g, h = state
+        for j in range(80):
+            ep1 = rotr(e, 14) ^ rotr(e, 18) ^ rotr(e, 41)
+            ch = (e & f) ^ ((~e & mask64) & g)
+            t1 = (h + ep1 + ch + ks[j] + w[j]) & mask64
+            ep0 = rotr(a, 28) ^ rotr(a, 34) ^ rotr(a, 39)
+            maj = (a & b) ^ (a & c) ^ (b & c)
+            t2 = (ep0 + maj) & mask64
+            h, g, f, e, d, c, b, a = g, f, e, (d + t1) & mask64, c, b, a, (t1 + t2) & mask64
+        return [(s + x) & mask64 for s, x in zip(state, (a, b, c, d, e, f, g, h))]
+
+    ms_entries = re.findall(r'\{\s*"([^"]+)",\s*\{([^}]+)\}\s*\}', hash_src)
+    if len(ms_entries) != 15:
+        raise ValueError(f"Expected 15 precomputed SHA-512 midstates, found {len(ms_entries)}")
+    pad128 = b"\x80" + b"\x00" * 111 + (128 * 8).to_bytes(16, "big")
+    for tag, body in ms_entries:
+        words = [int(x.strip().removesuffix("ULL"), 16) for x in body.split(",")]
+        th = hashlib.sha512(tag.encode("ascii")).digest()
+        expected_ms = compress(iv, th + th)
+        if words != expected_ms:
+            raise ValueError(f"Precomputed SHA-512 midstate mismatch for tag {tag!r}")
+        fin = b"".join(x.to_bytes(8, "big") for x in compress(words, pad128))
+        if fin != hashlib.sha512(th + th).digest():
+            raise ValueError(f"SHA-512 IV/K constants failed empty-suffix cross-check for {tag!r}")
+
 
 def run(executable):
     check_constants()
@@ -61,17 +107,21 @@ def run(executable):
               2**784 - 1, 2**1152 - 1):
         reduce_case(a.to_bytes(144, "big"), ref.N - 1)
     for i in range(128):
-        length = (0, 1, 32, 64, 66, 98, 143, 144, 145, 192, 255)[i % 11]
-        block = hashlib.shake_256(b"archive" + bytes([i])).digest(length + 98)
+        length = (0, 1, 32, 64, 66, 98, 128, 143, 144, 145, 192, 255)[i % 12]
+        needed = length + 128
+        block = b"".join(
+            hashlib.sha512(b"archive" + bytes([i, ctr])).digest()
+            for ctr in range((needed + 63) // 64)
+        )[:needed]
         reduce_case(block[:length], 1 + int.from_bytes(block[length:], "big") % (ref.N - 1))
 
-    for i, length in enumerate((0, 1, 31, 32, 64, 135, 136, 137, 255)):
+    for i, length in enumerate((0, 1, 31, 32, 64, 127, 128, 129, 255)):
         key = (1, 2, ref.N - 1, 2**520, 2**512 - 1, ref.N - 2,
                2**256 + 1, 2**519 - 1, ref.N // 3)[i]
         msg = bytes(range(length))
         inputs.extend(b"S" + bytes([length]) + msg + ref.int_to_bytes66(key))
         expected.append(("compressed key", ref.point_compress(ref.point_mul(key, ref.G))))
-        sig = ref.schnorr_sign(key, msg, bytes(64))
+        sig = ref.schnorr_sign(key, msg, bytes(32))
         for label in ("raw", "keypair", "raw checked", "keypair checked"):
             expected.append((label, sig))
 

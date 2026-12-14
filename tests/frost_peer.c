@@ -11,8 +11,10 @@
     exit(EXIT_FAILURE); \
 } } while (0)
 
-/* Freeze the layouts that changed in ABI 2. */
-_Static_assert(P521_SCHNORR_ABI_VERSION == 2, "review ABI");
+/* Freeze the layouts and constants in ABI 3. */
+_Static_assert(P521_SCHNORR_ABI_VERSION == 3, "review ABI");
+_Static_assert(P521_AUX_RAND_SIZE == 32, "aux rand size");
+_Static_assert(P521_FROST_PROFILE_ID == 3U, "FROST profile");
 _Static_assert(sizeof(p521_musig_secnonce_t) == 340, "MuSig2 nonce size");
 _Static_assert(sizeof(p521_musig_session_t) == 540, "MuSig2 session size");
 _Static_assert(sizeof(p521_frost_secnonce_t) == 340, "FROST nonce size");
@@ -35,7 +37,7 @@ static uint32_t recv_u32(void) {
 
 int main(int argc, char **argv) {
     CHECK(argc == 2);
-    CHECK(strcmp(P521_SCHNORR_VERSION, "0.2.0") == 0);
+    CHECK(strcmp(P521_SCHNORR_VERSION, "0.3.0") == 0);
     p521_ctx_t *ctx = p521_ctx_create();
     CHECK(ctx);
     const uint8_t msg[] = "FROST interoperability";

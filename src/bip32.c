@@ -3,11 +3,9 @@
 #include <ctype.h>
 #include <string.h>
 
-#define P521_BIP32_DERIVE_OUT_SIZE (P521_WIDE_SCALAR_SIZE + P521_BIP32_CHAINCODE_SIZE) /* 162 */
-
 static p521_status_t compute_fingerprint(uint8_t fp_out[4],
                                          const uint8_t pubkey[P521_PUBKEY_SIZE]) {
-    return p521_tagged_hash("P521/BIP32/fingerprint", pubkey, P521_PUBKEY_SIZE, fp_out, 4);
+    return p521_tagged_hash("P521Schnorr/BIP32/fingerprint", pubkey, P521_PUBKEY_SIZE, fp_out, 4);
 }
 
 p521_status_t p521_bip32_master_from_seed(p521_ctx_t *ctx,
@@ -17,14 +15,20 @@ p521_status_t p521_bip32_master_from_seed(p521_ctx_t *ctx,
         return P521_ERR_INVALID_ARG;
     }
 
-    uint8_t I[P521_BIP32_DERIVE_OUT_SIZE];
+    uint8_t cc[P521_BIP32_CHAINCODE_SIZE];
     p521_scalar_t k;
     memset(&k, 0, sizeof(k));
 
-    p521_status_t st = p521_tagged_hash("P521/BIP32/master", seed, seed_len, I, sizeof(I));
-    if (st != P521_OK) goto cleanup;
+    p521_tagged_wide_ctx_t hk;
+    p521_tagged_ctx_t hcc;
+    p521_tagged_wide_init(&hk, "P521Schnorr/BIP32/master");
+    p521_tagged_wide_update(&hk, seed, seed_len);
+    p521_tagged_init(&hcc, "P521Schnorr/BIP32/master");
+    p521_tagged_update_u8(&hcc, 0x02U);
+    p521_tagged_update(&hcc, seed, seed_len);
 
-    st = p521_scalar_from_wide_bytes(ctx, &k, I, P521_WIDE_SCALAR_SIZE);
+    p521_status_t st = p521_tagged_wide_final_scalar(ctx, &hk, &k);
+    p521_tagged_final(&hcc, cc);
     if (st != P521_OK || p521_scalar_is_zero(&k)) {
         st = P521_ERR_INVALID_KEY;
         goto cleanup;
@@ -34,13 +38,13 @@ p521_status_t p521_bip32_master_from_seed(p521_ctx_t *ctx,
     st = p521_scalar_to_bytes(ctx, master_out->seckey, &k);
     if (st != P521_OK) goto cleanup;
 
-    memcpy(master_out->chain_code, I + P521_WIDE_SCALAR_SIZE, P521_BIP32_CHAINCODE_SIZE);
+    memcpy(master_out->chain_code, cc, P521_BIP32_CHAINCODE_SIZE);
     master_out->depth = 0;
     master_out->child_index = 0;
     st = P521_OK;
 
 cleanup:
-    p521_backend_memzero(I, sizeof(I));
+    p521_backend_memzero(cc, sizeof(cc));
     p521_scalar_clear(&k);
     return st;
 }
@@ -70,10 +74,9 @@ static p521_status_t bip32_derive_xprv_ex(p521_ctx_t *ctx,
     if (parent->depth == 255) return P521_ERR_INVALID_PATH;
 
     uint8_t parent_pk[P521_PUBKEY_SIZE];
-    uint8_t I[P521_BIP32_DERIVE_OUT_SIZE];
+    uint8_t cc[P521_BIP32_CHAINCODE_SIZE];
     uint8_t tweak_bytes[P521_SCALAR_SIZE];
     p521_bip32_xprv_t tmp_out;
-    p521_tagged_ctx_t *h = NULL;
     p521_scalar_t tweak;
     memset(&tweak, 0, sizeof(tweak));
     p521_status_t st = P521_ERR_BACKEND;
@@ -87,27 +90,32 @@ static p521_status_t bip32_derive_xprv_ex(p521_ctx_t *ctx,
         if (st != P521_OK) goto cleanup;
     }
 
-    h = p521_tagged_new("P521/BIP32/child");
-    if (!h) { st = P521_ERR_ALLOC; goto cleanup; }
+    {
+        p521_tagged_wide_ctx_t hk;
+        p521_tagged_ctx_t hcc;
+        p521_tagged_wide_init(&hk, "P521Schnorr/BIP32/child");
+        p521_tagged_init(&hcc, "P521Schnorr/BIP32/child");
+        p521_tagged_update_u8(&hcc, 0x02U);
 
-    st = p521_tagged_update(h, parent->chain_code, P521_BIP32_CHAINCODE_SIZE);
-    if (st == P521_OK) {
+        p521_tagged_wide_update(&hk, parent->chain_code, P521_BIP32_CHAINCODE_SIZE);
+        p521_tagged_update(&hcc, parent->chain_code, P521_BIP32_CHAINCODE_SIZE);
         if (is_hardened) {
-            uint8_t zero = 0x00U;
-            st = p521_tagged_update(h, &zero, 1);
-            if (st == P521_OK) st = p521_tagged_update(h, parent->seckey, P521_SCALAR_SIZE);
+            p521_tagged_wide_update_u8(&hk, 0x00U);
+            p521_tagged_wide_update(&hk, parent->seckey, P521_SCALAR_SIZE);
+            p521_tagged_update_u8(&hcc, 0x00U);
+            p521_tagged_update(&hcc, parent->seckey, P521_SCALAR_SIZE);
         } else {
-            st = p521_tagged_update(h, parent_pk, P521_PUBKEY_SIZE);
+            p521_tagged_wide_update(&hk, parent_pk, P521_PUBKEY_SIZE);
+            p521_tagged_update(&hcc, parent_pk, P521_PUBKEY_SIZE);
         }
-    }
-    if (st == P521_OK) st = p521_tagged_update_u32_be(h, index);
-    if (st == P521_OK) st = p521_tagged_final(h, I, sizeof(I));
-    p521_tagged_free(h);
-    h = NULL;
-    if (st != P521_OK) goto cleanup;
+        p521_tagged_wide_update_u32_be(&hk, index);
+        p521_tagged_update_u32_be(&hcc, index);
 
-    st = p521_scalar_from_wide_bytes(ctx, &tweak, I, P521_WIDE_SCALAR_SIZE);
-    if (st != P521_OK) goto cleanup;
+        st = p521_tagged_wide_final_scalar(ctx, &hk, &tweak);
+        p521_tagged_final(&hcc, cc);
+        if (st != P521_OK) goto cleanup;
+    }
+
     st = p521_scalar_to_bytes(ctx, tweak_bytes, &tweak);
     if (st != P521_OK) goto cleanup;
 
@@ -115,7 +123,7 @@ static p521_status_t bip32_derive_xprv_ex(p521_ctx_t *ctx,
     st = p521_seckey_tweak_add(ctx, tmp_out.seckey, parent->seckey, tweak_bytes);
     if (st != P521_OK) goto cleanup;
 
-    memcpy(tmp_out.chain_code, I + P521_WIDE_SCALAR_SIZE, P521_BIP32_CHAINCODE_SIZE);
+    memcpy(tmp_out.chain_code, cc, P521_BIP32_CHAINCODE_SIZE);
     tmp_out.depth = (uint8_t)(parent->depth + 1);
     tmp_out.child_index = index;
     if (need_fingerprint) {
@@ -127,9 +135,8 @@ static p521_status_t bip32_derive_xprv_ex(p521_ctx_t *ctx,
     st = P521_OK;
 
 cleanup:
-    p521_tagged_free(h);
     p521_scalar_clear(&tweak);
-    p521_backend_memzero(I, sizeof(I));
+    p521_backend_memzero(cc, sizeof(cc));
     p521_backend_memzero(tweak_bytes, sizeof(tweak_bytes));
     p521_backend_memzero(&tmp_out, sizeof(tmp_out));
     return st;
@@ -150,9 +157,8 @@ p521_status_t p521_bip32_derive_xpub(p521_ctx_t *ctx,
     if (index & P521_BIP32_HARDENED_BIT) return P521_ERR_INVALID_ARG;
     if (parent->depth == 255) return P521_ERR_INVALID_PATH;
 
-    uint8_t I[P521_BIP32_DERIVE_OUT_SIZE];
+    uint8_t cc[P521_BIP32_CHAINCODE_SIZE];
     p521_bip32_xpub_t tmp_out;
-    p521_tagged_ctx_t *h = NULL;
     p521_scalar_t tweak;
     memset(&tweak, 0, sizeof(tweak));
     p521_point_t *P = p521_point_new(ctx);
@@ -166,20 +172,25 @@ p521_status_t p521_bip32_derive_xpub(p521_ctx_t *ctx,
     st = p521_point_from_compressed(ctx, P, parent->pubkey);
     if (st != P521_OK) goto cleanup;
 
-    h = p521_tagged_new("P521/BIP32/child");
-    if (!h) { st = P521_ERR_ALLOC; goto cleanup; }
+    {
+        p521_tagged_wide_ctx_t hk;
+        p521_tagged_ctx_t hcc;
+        p521_tagged_wide_init(&hk, "P521Schnorr/BIP32/child");
+        p521_tagged_init(&hcc, "P521Schnorr/BIP32/child");
+        p521_tagged_update_u8(&hcc, 0x02U);
 
-    if ((st = p521_tagged_update(h, parent->chain_code, P521_BIP32_CHAINCODE_SIZE)) != P521_OK ||
-        (st = p521_tagged_update(h, parent->pubkey, P521_PUBKEY_SIZE)) != P521_OK ||
-        (st = p521_tagged_update_u32_be(h, index)) != P521_OK ||
-        (st = p521_tagged_final(h, I, sizeof(I))) != P521_OK) {
-        goto cleanup;
+        p521_tagged_wide_update(&hk, parent->chain_code, P521_BIP32_CHAINCODE_SIZE);
+        p521_tagged_wide_update(&hk, parent->pubkey, P521_PUBKEY_SIZE);
+        p521_tagged_wide_update_u32_be(&hk, index);
+
+        p521_tagged_update(&hcc, parent->chain_code, P521_BIP32_CHAINCODE_SIZE);
+        p521_tagged_update(&hcc, parent->pubkey, P521_PUBKEY_SIZE);
+        p521_tagged_update_u32_be(&hcc, index);
+
+        st = p521_tagged_wide_final_scalar(ctx, &hk, &tweak);
+        p521_tagged_final(&hcc, cc);
+        if (st != P521_OK) goto cleanup;
     }
-    p521_tagged_free(h);
-    h = NULL;
-
-    st = p521_scalar_from_wide_bytes(ctx, &tweak, I, P521_WIDE_SCALAR_SIZE);
-    if (st != P521_OK) goto cleanup;
 
     memset(&tmp_out, 0, sizeof(tmp_out));
     if ((st = p521_point_mul_gen(ctx, T, &tweak)) != P521_OK ||
@@ -193,7 +204,7 @@ p521_status_t p521_bip32_derive_xpub(p521_ctx_t *ctx,
     st = p521_point_to_compressed(ctx, tmp_out.pubkey, Q);
     if (st != P521_OK) goto cleanup;
 
-    memcpy(tmp_out.chain_code, I + P521_WIDE_SCALAR_SIZE, P521_BIP32_CHAINCODE_SIZE);
+    memcpy(tmp_out.chain_code, cc, P521_BIP32_CHAINCODE_SIZE);
     tmp_out.depth = (uint8_t)(parent->depth + 1);
     tmp_out.child_index = index;
     st = compute_fingerprint(tmp_out.parent_fingerprint, parent->pubkey);
@@ -203,12 +214,11 @@ p521_status_t p521_bip32_derive_xpub(p521_ctx_t *ctx,
     st = P521_OK;
 
 cleanup:
-    p521_tagged_free(h);
     p521_scalar_clear(&tweak);
     p521_point_free(P);
     p521_point_free(T);
     p521_point_free(Q);
-    p521_backend_memzero(I, sizeof(I));
+    p521_backend_memzero(cc, sizeof(cc));
     return st;
 }
 

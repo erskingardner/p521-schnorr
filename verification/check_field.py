@@ -10,7 +10,7 @@ import re
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE = ROOT / "src/backend_openssl.c"
+SOURCE = ROOT / "src/backend.c"
 SAFEGCD_HEADER = ROOT / "src/safegcd_internal.h"
 SCALAR_SOURCE = ROOT / "src/scalar.c"
 

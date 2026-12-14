@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
 Independent pure-Python reference implementation of p521-schnorr (SPEC.md).
-Uses ONLY Python's built-in big-int arithmetic and hashlib.shake_256
-(no OpenSSL EC calls) so it independently verifies the C implementation.
+Uses ONLY Python's built-in big-int arithmetic and hashlib.sha512
+so it independently verifies the C implementation and SHRINCSnet parity.
 """
 
 import hashlib
@@ -21,13 +21,21 @@ Gy = 0x011839296A789A3BC0045C8A5FB42C7D1BD998F54449579B446817AFBD17273E662C97EE7
 G = (Gx, Gy)
 
 
-def tagged_shake256(tag: str, msg: bytes, out_len: int) -> bytes:
-    th = hashlib.shake_256(tag.encode("ascii")).digest(64)
-    return hashlib.shake_256(th + th + msg).digest(out_len)
+def tagged_sha512(tag: str, msg: bytes, out_len: int = 64) -> bytes:
+    assert 1 <= out_len <= 64
+    th = hashlib.sha512(tag.encode("ascii")).digest()
+    return hashlib.sha512(th + th + msg).digest()[:out_len]
 
 
-def tagged_hash_to_scalar(tag: str, msg: bytes) -> int:
-    return int.from_bytes(tagged_shake256(tag, msg, 98), "big") % N
+def tagged_challenge(msg: bytes) -> int:
+    # 2^512 < N, so no mod N reduction is needed (exact SHRINCSnet rule).
+    return int.from_bytes(tagged_sha512("P521Schnorr/challenge", msg, 64), "big")
+
+
+def tagged_wide_scalar(tag: str, msg: bytes) -> int:
+    hi = tagged_sha512(tag, b"\x00" + msg, 64)
+    lo = tagged_sha512(tag, b"\x01" + msg, 64)
+    return int.from_bytes(hi + lo, "big") % N
 
 
 def int_to_bytes66(v: int) -> bytes:
@@ -102,17 +110,17 @@ def lift_x(x_bytes: bytes):
 
 
 def schnorr_sign(seckey: int, msg: bytes, aux_rand: bytes) -> bytes:
+    assert len(aux_rand) == 32
     P_pt = point_mul(seckey, G)
     d = (N - seckey) % N if (P_pt[1] & 1) else seckey
     pk_x = int_to_bytes66(P_pt[0])
-    aux_h = tagged_shake256("P521/BIP340/aux", aux_rand, 66)
-    t = bytes(a ^ b for a, b in zip(int_to_bytes66(d), aux_h))
-    k_prime = tagged_hash_to_scalar("P521/BIP340/nonce", t + pk_x + msg)
+    t = tagged_sha512("P521Schnorr/aux", int_to_bytes66(d) + aux_rand, 64)
+    k_prime = tagged_wide_scalar("P521Schnorr/nonce", t + pk_x + msg)
     assert k_prime != 0
     R = point_mul(k_prime, G)
     k = (N - k_prime) % N if (R[1] & 1) else k_prime
     r_x = int_to_bytes66(R[0])
-    e = tagged_hash_to_scalar("P521/BIP340/challenge", r_x + pk_x + msg)
+    e = tagged_challenge(r_x + pk_x + msg)
     s = (k + e * d) % N
     return r_x + int_to_bytes66(s)
 
@@ -128,7 +136,7 @@ def schnorr_verify(sig: bytes, msg: bytes, pk_x: bytes) -> bool:
     s = int.from_bytes(s_bytes, "big")
     if r >= P or s >= N:
         return False
-    e = tagged_hash_to_scalar("P521/BIP340/challenge", r_bytes + pk_x + msg)
+    e = tagged_challenge(r_bytes + pk_x + msg)
     R = point_add(point_mul(s, G), point_mul((N - e) % N, P_pt))
     return R is not None and (R[1] & 1) == 0 and R[0] == r
 
@@ -149,16 +157,15 @@ def xonly_tweak_pubkey(pk_x: bytes, tweak: int):
 def bip32_master(seed: bytes):
     if len(seed) < 16:
         raise ValueError("A seed must contain at least 16 bytes")
-    I = tagged_shake256("P521/BIP32/master", seed, 162)
-    sk = int.from_bytes(I[:98], "big") % N
+    sk = tagged_wide_scalar("P521Schnorr/BIP32/master", seed)
     if sk == 0:
         raise ValueError("Invalid master key")
-    cc = I[98:]
+    cc = tagged_sha512("P521Schnorr/BIP32/master", b"\x02" + seed, 64)
     return sk, cc
 
 
 def bip32_fingerprint(pk_comp: bytes) -> bytes:
-    return tagged_shake256("P521/BIP32/fingerprint", pk_comp, 4)
+    return tagged_sha512("P521Schnorr/BIP32/fingerprint", pk_comp, 4)
 
 
 def bip32_child_priv(sk: int, cc: bytes, idx: int):
@@ -168,22 +175,22 @@ def bip32_child_priv(sk: int, cc: bytes, idx: int):
         data = b"\x00" + int_to_bytes66(sk) + struct.pack(">I", idx)
     else:
         data = pk + struct.pack(">I", idx)
-    I = tagged_shake256("P521/BIP32/child", cc + data, 162)
-    tweak = int.from_bytes(I[:98], "big") % N
+    tweak = tagged_wide_scalar("P521Schnorr/BIP32/child", cc + data)
     child = (sk + tweak) % N
     if child == 0:
         raise ValueError("Invalid child key")
-    return child, I[98:], fp
+    child_cc = tagged_sha512("P521Schnorr/BIP32/child", b"\x02" + cc + data, 64)
+    return child, child_cc, fp
 
 
 def musig_keyagg_coef(L: bytes, pk2: bytes | None, pk: bytes) -> int:
     if pk2 is not None and pk == pk2:
         return 1
-    return tagged_hash_to_scalar("P521/KeyAgg coefficient", L + pk)
+    return tagged_wide_scalar("P521Schnorr/KeyAgg coefficient", L + pk)
 
 
 def musig_keyagg(pks: list[bytes]):
-    L = tagged_shake256("P521/KeyAgg list", b"".join(pks), 64)
+    L = tagged_sha512("P521Schnorr/KeyAgg list", b"".join(pks), 64)
     pk2 = None
     for pk in pks[1:]:
         if pk != pks[0]:
@@ -209,13 +216,13 @@ def musig_tweak(Q, gacc: int, tacc: int, tweak: int, is_xonly: bool):
     return Q, gacc, tacc
 
 
-def musig_nonce_gen_det(rand64: bytes, seckey: int | None, pubkey: bytes,
+def musig_nonce_gen_det(rand32: bytes, seckey: int | None, pubkey: bytes,
                         agg_pk: bytes | None, msg: bytes | None, extra_in: bytes):
+    assert len(rand32) == 32
     if seckey is not None:
-        aux_h = tagged_shake256("P521/MuSig/aux", rand64, 66)
-        rand_prime = bytes(a ^ b for a, b in zip(int_to_bytes66(seckey), aux_h))
+        rand_prime = tagged_sha512("P521Schnorr/MuSig/aux", int_to_bytes66(seckey) + rand32, 64)
     else:
-        rand_prime = b"\x00\x00" + rand64
+        rand_prime = (b"\x00" * 32) + rand32
 
     ks = []
     pubnonce = b""
@@ -230,7 +237,7 @@ def musig_nonce_gen_det(rand64: bytes, seckey: int | None, pubkey: bytes,
         else:
             buf += b"\x00"
         buf += struct.pack(">I", len(extra_in)) + extra_in + bytes([idx])
-        k = tagged_hash_to_scalar("P521/MuSig/nonce", buf)
+        k = tagged_wide_scalar("P521Schnorr/MuSig/nonce", buf)
         assert k != 0
         ks.append(k)
         pubnonce += point_compress(point_mul(k, G))
@@ -254,13 +261,13 @@ def musig_sign_and_agg(pks: list[bytes], signers: list[tuple[int, int, int, byte
     R1 = None if aggnonce[:67] == b"\x00" * 67 else point_decompress(aggnonce[:67])
     R2 = None if aggnonce[67:] == b"\x00" * 67 else point_decompress(aggnonce[67:])
     Q_x = int_to_bytes66(Q[0])
-    b = tagged_hash_to_scalar("P521/MuSig/noncecoef", aggnonce + Q_x + msg)
+    b = tagged_wide_scalar("P521Schnorr/MuSig/noncecoef", aggnonce + Q_x + msg)
     R = R1 if R2 is None else point_add(R1, point_mul(b, R2))
     if R is None:
         R = G
     r_neg = (R[1] & 1) == 1
     R_x = int_to_bytes66(R[0])
-    e = tagged_hash_to_scalar("P521/BIP340/challenge", R_x + Q_x + msg)
+    e = tagged_challenge(R_x + Q_x + msg)
 
     psigs = []
     s_sum = 0
@@ -290,21 +297,22 @@ def frost_eval_poly(coeffs: list[int], x: int) -> int:
     return acc
 
 
-def frost_nonce_gen_det(rand64: bytes, secret_share: int):
+def frost_nonce_gen_det(rand32: bytes, secret_share: int):
+    assert len(rand32) == 32
     ss_bytes = int_to_bytes66(secret_share)
-    d = tagged_hash_to_scalar("P521/FROST/nonce", rand64 + ss_bytes + b"\x00")
-    e = tagged_hash_to_scalar("P521/FROST/nonce", rand64 + ss_bytes + b"\x01")
+    d = tagged_wide_scalar("P521Schnorr/FROST/nonce", rand32 + ss_bytes + b"\x00")
+    e = tagged_wide_scalar("P521Schnorr/FROST/nonce", rand32 + ss_bytes + b"\x01")
     D = point_compress(point_mul(d, G))
     E = point_compress(point_mul(e, G))
     return d, e, D, E
 
 
 def frost_roster_hash(group_pk: bytes, signer_ids: list[int]) -> bytes:
-    # Profile 2 uses the group-bound rho formula below. Profile and roster
-    # metadata stay outside the binding-factor input and final signature.
+    # Profile 3 uses SHA-512 with the group-bound rho formula below. Profile and
+    # roster metadata stay outside the binding-factor input and final signature.
     ids = b"".join(struct.pack(">I", i) for i in sorted(signer_ids))
-    data = struct.pack(">I", 2) + group_pk + struct.pack(">I", len(signer_ids)) + ids
-    return tagged_shake256("P521/FROST/roster", data, 64)
+    data = struct.pack(">I", 3) + group_pk + struct.pack(">I", len(signer_ids)) + ids
+    return tagged_sha512("P521Schnorr/FROST/roster", data, 64)
 
 
 def frost_lagrange(target_id: int, ids: list[int]) -> int:
@@ -324,14 +332,14 @@ def frost_session(group_pk: bytes, commitments: dict[int, tuple[bytes, bytes]], 
     R = None
     for i in ids:
         rho_in = group_pk + struct.pack(">Q", len(msg)) + msg + B_enc + struct.pack(">I", i)
-        rho = tagged_hash_to_scalar("P521/FROST/rho", rho_in)
+        rho = tagged_wide_scalar("P521Schnorr/FROST/rho", rho_in)
         rhos[i] = rho
         Di, Ei = map(point_decompress, commitments[i])
         R = point_add(R, point_add(Di, point_mul(rho, Ei)))
     assert R is not None
     r_odd = (R[1] & 1) == 1
     R_x = int_to_bytes66(R[0])
-    c = tagged_hash_to_scalar("P521/BIP340/challenge", R_x + group_pk[1:] + msg)
+    c = tagged_challenge(R_x + group_pk[1:] + msg)
     return rhos, r_odd, R_x, c
 
 
@@ -367,7 +375,7 @@ if __name__ == "__main__":
 
     # Vector 1: Schnorr
     sk1 = 0x123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0
-    aux1 = bytes(range(64))
+    aux1 = bytes(range(32))
     msg1 = b"p521-schnorr test vector 1"
     pk1_comp = point_compress(point_mul(sk1, G))
     sig1 = schnorr_sign(sk1, msg1, aux1)
@@ -375,6 +383,29 @@ if __name__ == "__main__":
     # Non-canonical signature/pubkey lengths must be rejected
     assert not schnorr_verify(sig1[:66] + b"\x00" + sig1[66:], msg1, pk1_comp[1:])
     assert not schnorr_verify(sig1, msg1, b"\x00" + pk1_comp[1:])
+
+    # Independent cross-check against published SHRINCSnet vectors (bitcoin-dev)
+    shrincsnet_vectors = [
+        (1, bytes.fromhex("8b88b43905a9709b2866ba9d1360f5455357966d7b37bfe25d40d5b6b52f1454"),
+         "01c69a48c43c52bfddb33b32cb5a87b507de5b33f8c8c6af72f3feb0794464979e63241c9e82c8f1fb99e21121ba66d5868a812e8df5cb0001224d0ae118d25442f000efdbdd3d58d2d3b488254bddb7e448c2f2e63ef44e4abc039728315a3332b3ca710d5e7486a8f367d04a2eb52605d93abd3a07316c5c66dabd1c9ac70cdee22762"),
+        (1, b"",
+         "00acc7b18d8798ff1069d22a3756927795672695db0b83cee6d96c82c6ebc717097a6bb531069d3ec158470e986a97c324fe94395d231943d40445ce50b92f4576ab0062ac57490374fc357fd8009d36430bd0602f35d53bba69d5f3064233ece250aea755c1fb792a5083130679d4cac95827c05982bf802a2f150c9bd64f2b9c87f975"),
+        (1, bytes.fromhex(
+            "1144eaee067d5082c955c1f5e090f7decd02b2765020fdc19545561e442d5cf8"
+            "d2ec2850284951155047235e853023401ef0fc8db7cd2442d63214c4b3faa879"
+            "fea7ea085babfae9de65b88f093e76e898822fa3e905521730fb6741fd95d483"
+            "4b38cadb59c692627eb1a79a6a820a001753719452ac15752cc79052b777fbaa"
+            "756dc44ae9e236c3b22ba634e9b3e0203299f20bcdb7e5ff221d9ec97395cfe4"
+            "aa48a1eb4742513afd07a6a5b965f820ab0549cd6863561762adfb65225c2339"
+            "023ed03b53417ef1"),
+         "0018ad3a7d5d182ea40d070a7948a926ad1c23a98068a34a179f9f6dfebe9a55f70ef64504783dbf90080c100e56c33bdc6ea4375de56f1e2afa4872290a9b4eb509016659a8caa5d1b4519a1efcbd903e323ca539bcca8681c75062761b18a1971148741351a53ac265d11c70693fa336f008075e57ddfb61ec59e629d6e0d6d2f56119"),
+        (N - 1, bytes.fromhex("06bec24cf4d2418e5322cf077f1485b837171baf9b7141ca23e990584b161ad4"),
+         "0196bfd1c8f2649fc18f9c1e300d33bcd96d67175b37e4f2b4305d27fb89a9cf03aa4fa784e9464a475cdd7b47881a876b08c2afa74a093be7d206731276eec066b90048321b7971dab9403f6010d903350477d1fb439d5394f386cc8c9c0700ffad8912dddb52c11f77e70bf974cc2b23254f7e46ab63b8c1a46433429b01341faeb6f6"),
+    ]
+    for sh_sk, sh_msg, sh_exp_hex in shrincsnet_vectors:
+        sh_sig = schnorr_sign(sh_sk, sh_msg, bytes(32))
+        assert sh_sig.hex() == sh_exp_hex
+        assert schnorr_verify(sh_sig, sh_msg, int_to_bytes66(point_mul(sh_sk, G)[0]))
 
     # Vector 2: BIP32 m/44'/0'/0'/0/0
     seed = bytes(range(32))
@@ -403,9 +434,9 @@ if __name__ == "__main__":
     Q_m, gacc_m, tacc_m = musig_tweak(Q_m, gacc_m, tacc_m, tw_xonly, True)
     musig_msg = b"MuSig2 duplicate-key tweaked KAT"
     agg_xpk_m = int_to_bytes66(Q_m[0])
-    r0 = bytes([0x10 + i for i in range(64)])
-    r1 = bytes([0x50 + i for i in range(64)])
-    r2 = bytes([0x90 + i for i in range(64)])
+    r0 = bytes([0x10 + i for i in range(32)])
+    r1 = bytes([0x50 + i for i in range(32)])
+    r2 = bytes([0x90 + i for i in range(32)])
     k1_0, k2_0, pn0 = musig_nonce_gen_det(r0, sk1, pk1_comp, agg_xpk_m, musig_msg, b"")
     k1_1, k2_1, pn1 = musig_nonce_gen_det(r1, None, pk1_comp, None, None, b"ctx")
     k1_2, k2_2, pn2 = musig_nonce_gen_det(r2, sk2, pk2_comp, agg_xpk_m, musig_msg, b"ctx2")
@@ -422,8 +453,8 @@ if __name__ == "__main__":
     frost_group_pk = point_compress(point_mul(a0, G))
     assert frost_group_pk[0] == 0x03
     frost_shares = {i: frost_eval_poly([a0, a1], i) for i in (1, 2, 3)}
-    fn1 = frost_nonce_gen_det(bytes([0xA0 + i for i in range(64)]), frost_shares[1])
-    fn3 = frost_nonce_gen_det(bytes([0xC0 + i for i in range(64)]), frost_shares[3])
+    fn1 = frost_nonce_gen_det(bytes([0xA0 + i for i in range(32)]), frost_shares[1])
+    fn3 = frost_nonce_gen_det(bytes([0xC0 + i for i in range(32)]), frost_shares[3])
     frost_msg = b"FROST 2-of-3 odd-Y KAT vector"
     frost_zshares, frost_sig, frost_rodd = frost_sign_and_agg(
         frost_group_pk, frost_shares, {1: fn1, 3: fn3}, frost_msg
@@ -437,8 +468,8 @@ if __name__ == "__main__":
     frost2_group_pk = point_compress(point_mul(b0, G))
     assert frost2_group_pk[0] == 0x02
     frost2_shares = {i: frost_eval_poly([b0, b1], i) for i in (1, 2, 3)}
-    f2n1 = frost_nonce_gen_det(bytes([3]) * 64, frost2_shares[1])
-    f2n2 = frost_nonce_gen_det(bytes([4]) * 64, frost2_shares[2])
+    f2n1 = frost_nonce_gen_det(bytes([1]) * 32, frost2_shares[1])
+    f2n2 = frost_nonce_gen_det(bytes([2]) * 32, frost2_shares[2])
     frost2_msg = b"FROST even-Y odd-R KAT"
     frost2_zshares, frost2_sig, frost2_rodd = frost_sign_and_agg(
         frost2_group_pk, frost2_shares, {1: f2n1, 2: f2n2}, frost2_msg

@@ -2,12 +2,12 @@
 EXTENDS Naturals, FiniteSets
 (*
   One 2-of-3 signing attempt with an authenticated view of the roster.
-  0 is missing, 1 is legacy, 2 is supported, 3 is unknown. The real
+  0 is missing, 1 and 2 are legacy, 3 is supported, 4 is unknown. The real
   preflight requires agreement. The negative control removes that guard.
 *)
 CONSTANT RequireAgreement
 Participants == 1..3
-Profiles == 0..3
+Profiles == 0..4
 VARIABLES roster, coordinator, profile, checked, state, attempts, result
 vars == <<roster, coordinator, profile, checked, state, attempts, result>>
 
@@ -20,7 +20,7 @@ Init ==
     /\ attempts = [i \in roster |-> 0]
     /\ result = "negotiating"
 
-Agree == coordinator = 2 /\ (\A i \in roster : profile[i] = 2)
+Agree == coordinator = 3 /\ (\A i \in roster : profile[i] = 3)
 Start ==
     /\ result = "negotiating"
     /\ result' = IF RequireAgreement /\ ~Agree THEN "declined" ELSE "collecting"
@@ -62,7 +62,7 @@ Next ==
 Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
 Once == \A i \in roster : attempts[i] \in 0..1
 Compatible == result # "incompatible"
-CheckedCompatible == (coordinator = 2 /\ checked = roster /\ {profile[i] : i \in roster} = {1, 2}) => Compatible
+CheckedCompatible == (coordinator = 3 /\ checked = roster /\ (\E p \in {1, 2} : {profile[i] : i \in roster} = {p, 3})) => Compatible
 NoWaste == ~Agree => \A i \in roster : state[i] = "idle"
 Progress == <>(IF Agree THEN result = "complete" ELSE result = "declined")
 =============================================================================
