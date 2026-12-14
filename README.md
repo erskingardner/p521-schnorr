@@ -5,7 +5,7 @@ A thin C11 library implementing Bitcoin-style Schnorr protocols over **NIST P-52
 ## Features (v1)
 
 - **BIP340-style x-only Schnorr** (66-byte x-only public keys, 132-byte signatures, precomputed `p521_keypair_t` fast signing, signed-digit Pippenger batch verification)
-- **Constant-time scalar arithmetic & blinded secret multiplication** (branchless stack-allocated 9-limb arithmetic $\bmod n$, fixed-521-bit blinded secret scalar multiplication, fast 9-limb Mersenne $p = 2^{521} - 1$ `lift_x` decompression, and thread-safe immutable `p521_ctx_t`)
+- **Constant-time 9-limb scalar & projective curve arithmetic** (branchless stack-allocated 9-limb arithmetic $\bmod n$ and $\bmod (2^{521} - 1)$ with complete Renes–Costello–Batina projective formulas — zero OpenSSL `BIGNUM` or `EC_POINT` calls; thread-safe immutable `p521_ctx_t`)
 - **Bias-free SHAKE256 tagged hashing** (precomputed domain tag digests, sponge cloning, 98-byte wide reduction $\bmod n$ for P-521's 521-bit order)
 - **Key Tweaking** (plain, Taproot-style x-only, and in-place keypair tweaking)
 - **MuSig2 (BIP327-adapted)** (KeyAgg with second-unique-key optimization, CSPRNG-hedged one-shot secret nonces with self-verification and automatic zeroization, session/keyagg consistency binding, partial sign/verify/aggregate)

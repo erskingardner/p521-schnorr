@@ -38,12 +38,12 @@ jobs:
             cc: gcc
             cflags: -Werror
             ldflags: ""
-            cmake_args: -DP521_ENABLE_SANITIZERS=ON
+            cmake_args: -DCMAKE_BUILD_TYPE=RelWithDebInfo -DP521_ENABLE_SANITIZERS=ON
           - name: gcc-portable-32bit-scalar-asan
             cc: gcc
             cflags: -Werror -DP521_FORCE_PORTABLE_SCALAR
             ldflags: ""
-            cmake_args: -DP521_ENABLE_SANITIZERS=ON
+            cmake_args: -DCMAKE_BUILD_TYPE=RelWithDebInfo -DP521_ENABLE_SANITIZERS=ON
           - name: gcc-tsan
             cc: gcc
             cflags: -fsanitize=thread -Werror
@@ -86,7 +86,7 @@ jobs:
           CC: clang
           CFLAGS: -Werror
         run: |
-          cmake -S . -B build -DP521_BUILD_FUZZERS=ON -DP521_ENABLE_SANITIZERS=ON
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DP521_BUILD_FUZZERS=ON -DP521_ENABLE_SANITIZERS=ON
           cmake --build build -j
       - name: Run unit tests & fuzzer smoke run with seed corpus
         env:
