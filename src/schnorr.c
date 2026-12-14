@@ -107,17 +107,64 @@ p521_status_t p521_xonly_pubkey_verify(p521_ctx_t *ctx,
     return st;
 }
 
+p521_status_t p521_keypair_create(p521_ctx_t *ctx,
+                                  p521_keypair_t *keypair,
+                                  const uint8_t seckey[P521_SCALAR_SIZE]) {
+    if (!ctx || !keypair || !seckey) return P521_ERR_INVALID_ARG;
+    uint8_t pk[P521_PUBKEY_SIZE];
+    p521_status_t st = p521_pubkey_create(ctx, pk, seckey);
+    if (st != P521_OK) {
+        p521_backend_memzero(keypair, sizeof(*keypair));
+        return st;
+    }
+    memcpy(keypair->seckey, seckey, P521_SCALAR_SIZE);
+    memcpy(keypair->pubkey, pk, P521_PUBKEY_SIZE);
+    return P521_OK;
+}
+
+p521_status_t p521_keypair_pub(p521_ctx_t *ctx,
+                               uint8_t pubkey[P521_PUBKEY_SIZE],
+                               const p521_keypair_t *keypair) {
+    if (!ctx || !pubkey || !keypair) return P521_ERR_INVALID_ARG;
+    p521_status_t st = p521_pubkey_verify(ctx, keypair->pubkey);
+    if (st != P521_OK) return st;
+    memcpy(pubkey, keypair->pubkey, P521_PUBKEY_SIZE);
+    return P521_OK;
+}
+
+p521_status_t p521_keypair_xonly_pub(p521_ctx_t *ctx,
+                                     uint8_t xonly_pk[P521_XONLY_PUBKEY_SIZE],
+                                     int *y_parity,
+                                     const p521_keypair_t *keypair) {
+    if (!ctx || !xonly_pk || !keypair) return P521_ERR_INVALID_ARG;
+    return p521_xonly_pubkey_from_pubkey(ctx, xonly_pk, y_parity, keypair->pubkey);
+}
+
+p521_status_t p521_keypair_sec(p521_ctx_t *ctx,
+                               uint8_t seckey[P521_SCALAR_SIZE],
+                               const p521_keypair_t *keypair) {
+    if (!ctx || !seckey || !keypair) return P521_ERR_INVALID_ARG;
+    p521_status_t st = p521_seckey_verify(ctx, keypair->seckey);
+    if (st != P521_OK) return st;
+    memcpy(seckey, keypair->seckey, P521_SCALAR_SIZE);
+    return P521_OK;
+}
+
 /* ============================================================================
  * BIP340-Style Schnorr Signatures
  * ============================================================================ */
 
-p521_status_t p521_schnorr_sign(p521_ctx_t *ctx,
-                                uint8_t sig[P521_SIG_SIZE],
-                                const uint8_t *msg, size_t msg_len,
-                                const uint8_t seckey[P521_SCALAR_SIZE],
-                                const uint8_t aux_rand[P521_AUX_RAND_SIZE]) {
-    if (!ctx || !sig || (!msg && msg_len > 0) || !seckey) {
+p521_status_t p521_schnorr_sign_keypair(p521_ctx_t *ctx,
+                                        uint8_t sig[P521_SIG_SIZE],
+                                        const uint8_t *msg, size_t msg_len,
+                                        const p521_keypair_t *keypair,
+                                        const uint8_t aux_rand[P521_AUX_RAND_SIZE]) {
+    if (!ctx || !sig || (!msg && msg_len > 0) || !keypair) {
         return P521_ERR_INVALID_ARG;
+    }
+    if ((keypair->pubkey[0] != 0x02U && keypair->pubkey[0] != 0x03U) ||
+        !p521_fe_is_canonical(ctx, keypair->pubkey + 1)) {
+        return P521_ERR_INVALID_KEY;
     }
 
     p521_status_t st = P521_ERR_BACKEND;
@@ -125,7 +172,7 @@ p521_status_t p521_schnorr_sign(p521_ctx_t *ctx,
     uint8_t aux_hash[P521_SCALAR_SIZE];
     uint8_t d_bytes[P521_SCALAR_SIZE];
     uint8_t t[P521_SCALAR_SIZE];
-    uint8_t pk_x[P521_XONLY_PUBKEY_SIZE];
+    const uint8_t *pk_x = keypair->pubkey + 1;
     uint8_t r_x[P521_XONLY_PUBKEY_SIZE];
 
     p521_scalar_t d, k, e, s;
@@ -133,33 +180,24 @@ p521_status_t p521_schnorr_sign(p521_ctx_t *ctx,
     memset(&k, 0, sizeof(k));
     memset(&e, 0, sizeof(e));
     memset(&s, 0, sizeof(s));
-    p521_point_t  *P = p521_point_new(ctx);
-    p521_point_t  *R = p521_point_new(ctx);
+    p521_point_t *R = p521_point_new(ctx);
     p521_tagged_ctx_t *h = NULL;
 
-    if (!P || !R) {
+    if (!R) {
         st = P521_ERR_ALLOC;
         goto cleanup;
     }
 
-    /* 1. Parse d' in [1, n-1], compute P = d'*G, negate d if y(P) is odd */
-    st = p521_scalar_from_bytes(ctx, &d, seckey);
+    st = p521_scalar_from_bytes(ctx, &d, keypair->seckey);
     if (st != P521_OK || p521_scalar_is_zero(&d)) {
         st = P521_ERR_INVALID_KEY;
         goto cleanup;
     }
-    st = p521_point_mul_gen(ctx, P, &d);
-    if (st != P521_OK) goto cleanup;
-
-    int p_odd = 0;
-    st = p521_point_to_xonly(ctx, pk_x, &p_odd, P);
-    if (st != P521_OK) goto cleanup;
-    if (p_odd) {
+    if (keypair->pubkey[0] == 0x03U) {
         st = p521_scalar_neg(ctx, &d, &d);
         if (st != P521_OK) goto cleanup;
     }
 
-    /* 2. t = bytes(d) XOR tagged_shake256("P521/BIP340/aux", aux_rand, 66) */
     const uint8_t *aux_ptr = aux_rand;
     if (!aux_ptr) {
         st = p521_backend_rand_bytes(aux_buf, sizeof(aux_buf));
@@ -176,11 +214,10 @@ p521_status_t p521_schnorr_sign(p521_ctx_t *ctx,
         t[i] = d_bytes[i] ^ aux_hash[i];
     }
 
-    /* 3. k' = tagged_hash_to_scalar("P521/BIP340/nonce", t || pk_x || msg) */
     h = p521_tagged_new("P521/BIP340/nonce");
     if (!h) { st = P521_ERR_ALLOC; goto cleanup; }
     if ((st = p521_tagged_update(h, t, sizeof(t))) != P521_OK ||
-        (st = p521_tagged_update(h, pk_x, sizeof(pk_x))) != P521_OK ||
+        (st = p521_tagged_update(h, pk_x, P521_XONLY_PUBKEY_SIZE)) != P521_OK ||
         (st = p521_tagged_update(h, msg, msg_len)) != P521_OK ||
         (st = p521_tagged_final_scalar(ctx, h, &k)) != P521_OK) {
         goto cleanup;
@@ -193,7 +230,6 @@ p521_status_t p521_schnorr_sign(p521_ctx_t *ctx,
         goto cleanup;
     }
 
-    /* 4. R = k'*G; negate k if y(R) is odd */
     st = p521_point_mul_gen(ctx, R, &k);
     if (st != P521_OK) goto cleanup;
     int r_odd = 0;
@@ -204,11 +240,10 @@ p521_status_t p521_schnorr_sign(p521_ctx_t *ctx,
         if (st != P521_OK) goto cleanup;
     }
 
-    /* 5. e = tagged_hash_to_scalar("P521/BIP340/challenge", r_x || pk_x || msg) */
     h = p521_tagged_new("P521/BIP340/challenge");
     if (!h) { st = P521_ERR_ALLOC; goto cleanup; }
     if ((st = p521_tagged_update(h, r_x, sizeof(r_x))) != P521_OK ||
-        (st = p521_tagged_update(h, pk_x, sizeof(pk_x))) != P521_OK ||
+        (st = p521_tagged_update(h, pk_x, P521_XONLY_PUBKEY_SIZE)) != P521_OK ||
         (st = p521_tagged_update(h, msg, msg_len)) != P521_OK ||
         (st = p521_tagged_final_scalar(ctx, h, &e)) != P521_OK) {
         goto cleanup;
@@ -216,13 +251,11 @@ p521_status_t p521_schnorr_sign(p521_ctx_t *ctx,
     p521_tagged_free(h);
     h = NULL;
 
-    /* 6. s = (k + e * d) mod n */
     st = p521_scalar_mul(ctx, &s, &e, &d);
     if (st != P521_OK) goto cleanup;
     st = p521_scalar_add(ctx, &s, &k, &s);
     if (st != P521_OK) goto cleanup;
 
-    /* 7. sig = r_x || bytes(s) */
     memcpy(sig, r_x, P521_XONLY_PUBKEY_SIZE);
     st = p521_scalar_to_bytes(ctx, sig + P521_XONLY_PUBKEY_SIZE, &s);
 
@@ -232,12 +265,27 @@ cleanup:
     p521_scalar_clear(&k);
     p521_scalar_clear(&e);
     p521_scalar_clear(&s);
-    p521_point_free(P);
     p521_point_free(R);
     p521_backend_memzero(aux_buf, sizeof(aux_buf));
     p521_backend_memzero(aux_hash, sizeof(aux_hash));
     p521_backend_memzero(d_bytes, sizeof(d_bytes));
     p521_backend_memzero(t, sizeof(t));
+    return st;
+}
+
+p521_status_t p521_schnorr_sign(p521_ctx_t *ctx,
+                                uint8_t sig[P521_SIG_SIZE],
+                                const uint8_t *msg, size_t msg_len,
+                                const uint8_t seckey[P521_SCALAR_SIZE],
+                                const uint8_t aux_rand[P521_AUX_RAND_SIZE]) {
+    if (!ctx || !sig || (!msg && msg_len > 0) || !seckey) {
+        return P521_ERR_INVALID_ARG;
+    }
+    p521_keypair_t kp;
+    p521_status_t st = p521_keypair_create(ctx, &kp, seckey);
+    if (st != P521_OK) return st;
+    st = p521_schnorr_sign_keypair(ctx, sig, msg, msg_len, &kp, aux_rand);
+    p521_backend_memzero(&kp, sizeof(kp));
     return st;
 }
 

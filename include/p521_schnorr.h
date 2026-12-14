@@ -100,6 +100,32 @@ p521_status_t p521_pubkey_verify(p521_ctx_t *ctx, const uint8_t pubkey[P521_PUBK
 p521_status_t p521_xonly_pubkey_verify(p521_ctx_t *ctx,
                                        const uint8_t xonly_pk[P521_XONLY_PUBKEY_SIZE]);
 
+typedef struct {
+    uint8_t seckey[P521_SCALAR_SIZE];
+    uint8_t pubkey[P521_PUBKEY_SIZE];
+} p521_keypair_t;
+
+/** Derive a precomputed keypair (secret key + compressed pubkey) for fast signing. */
+p521_status_t p521_keypair_create(p521_ctx_t *ctx,
+                                  p521_keypair_t *keypair,
+                                  const uint8_t seckey[P521_SCALAR_SIZE]);
+
+/** Extract the 67-byte compressed public key from a keypair. */
+p521_status_t p521_keypair_pub(p521_ctx_t *ctx,
+                               uint8_t pubkey[P521_PUBKEY_SIZE],
+                               const p521_keypair_t *keypair);
+
+/** Extract the 66-byte x-only public key (and optional y_parity) from a keypair. */
+p521_status_t p521_keypair_xonly_pub(p521_ctx_t *ctx,
+                                     uint8_t xonly_pk[P521_XONLY_PUBKEY_SIZE],
+                                     int *y_parity,
+                                     const p521_keypair_t *keypair);
+
+/** Extract the 66-byte secret key from a keypair. */
+p521_status_t p521_keypair_sec(p521_ctx_t *ctx,
+                               uint8_t seckey[P521_SCALAR_SIZE],
+                               const p521_keypair_t *keypair);
+
 /* ============================================================================
  * Tagged SHAKE256 Helpers
  * ============================================================================ */
@@ -122,6 +148,16 @@ p521_status_t p521_schnorr_sign(p521_ctx_t *ctx,
                                 const uint8_t *msg, size_t msg_len,
                                 const uint8_t seckey[P521_SCALAR_SIZE],
                                 const uint8_t aux_rand[P521_AUX_RAND_SIZE]);
+
+/**
+ * Sign an arbitrary-length message using a precomputed keypair (~1.8x faster than
+ * p521_schnorr_sign by avoiding recomputing seckey * G on each signature).
+ */
+p521_status_t p521_schnorr_sign_keypair(p521_ctx_t *ctx,
+                                        uint8_t sig[P521_SIG_SIZE],
+                                        const uint8_t *msg, size_t msg_len,
+                                        const p521_keypair_t *keypair,
+                                        const uint8_t aux_rand[P521_AUX_RAND_SIZE]);
 
 /** Verify a 132-byte Schnorr signature against a 66-byte x-only public key. */
 p521_status_t p521_schnorr_verify(p521_ctx_t *ctx,
@@ -174,6 +210,11 @@ p521_status_t p521_xonly_pubkey_tweak_add(p521_ctx_t *ctx,
                                           int *y_parity,
                                           const uint8_t xonly_pk[P521_XONLY_PUBKEY_SIZE],
                                           const uint8_t tweak[P521_SCALAR_SIZE]);
+
+/** Apply an x-only (Taproot-style) tweak in-place to a precomputed keypair. */
+p521_status_t p521_keypair_xonly_tweak_add(p521_ctx_t *ctx,
+                                           p521_keypair_t *keypair,
+                                           const uint8_t tweak[P521_SCALAR_SIZE]);
 
 /* ============================================================================
  * MuSig2 (BIP327-Adapted for P-521)
