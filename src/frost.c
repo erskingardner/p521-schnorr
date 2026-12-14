@@ -253,6 +253,26 @@ static p521_status_t compute_all_lagrange(p521_ctx_t *ctx,
     return st;
 }
 
+/* Both inputs are canonical by this point. Use the Round 1 announcements or
+ * the Round 2 commitments to hash exactly the same ordered set of IDs. */
+static p521_status_t frost_roster_hash(uint8_t out[P521_HASH_SIZE],
+                                        const uint8_t group_pk[P521_PUBKEY_SIZE],
+                                        const p521_frost_signer_t *signers,
+                                        const p521_frost_commitment_t *commitments,
+                                        size_t n) {
+    p521_tagged_ctx_t *h = p521_tagged_new("P521/FROST/roster");
+    if (!h) return P521_ERR_ALLOC;
+    p521_status_t st = p521_tagged_update_u32_be(h, P521_FROST_PROFILE_ID);
+    if (st == P521_OK) st = p521_tagged_update(h, group_pk, P521_PUBKEY_SIZE);
+    if (st == P521_OK) st = p521_tagged_update_u32_be(h, (uint32_t)n);
+    for (size_t i = 0; i < n && st == P521_OK; ++i) {
+        st = p521_tagged_update_u32_be(h, signers ? signers[i].id : commitments[i].id);
+    }
+    if (st == P521_OK) st = p521_tagged_final(h, out, P521_HASH_SIZE);
+    p521_tagged_free(h);
+    return st;
+}
+
 typedef struct {
     size_t n;
     p521_frost_commitment_t *sorted;
@@ -293,13 +313,18 @@ static p521_status_t frost_prepare_session(p521_ctx_t *ctx,
                                            size_t n_commitments,
                                            const uint8_t group_pubkey[P521_PUBKEY_SIZE],
                                            const uint8_t *msg, size_t msg_len,
+                                           const uint8_t *expected_roster_hash,
                                            frost_prepared_session_t *sess_out) {
     memset(sess_out, 0, sizeof(*sess_out));
     if (n_commitments == 0 || n_commitments > P521_FROST_MAX_PARTICIPANTS ||
         n_commitments > SIZE_MAX / sizeof(p521_frost_commitment_t)) {
         return P521_ERR_INVALID_ARG;
     }
-    if (p521_pubkey_verify(ctx, group_pubkey) != P521_OK) return P521_ERR_INVALID_POINT;
+    for (size_t i = 0; i < n_commitments; ++i) {
+        if (commitments[i].profile != P521_FROST_PROFILE_ID) return P521_ERR_PROFILE_MISMATCH;
+    }
+    p521_status_t st = p521_pubkey_verify(ctx, group_pubkey);
+    if (st != P521_OK) return st;
 
     sess_out->n = n_commitments;
     sess_out->sorted = calloc(n_commitments, sizeof(*sess_out->sorted));
@@ -307,7 +332,7 @@ static p521_status_t frost_prepare_session(p521_ctx_t *ctx,
     sess_out->Ei     = calloc(n_commitments, sizeof(*sess_out->Ei));
     sess_out->rhos   = calloc(n_commitments, sizeof(*sess_out->rhos));
 
-    p521_status_t st = P521_ERR_ALLOC;
+    st = P521_ERR_ALLOC;
     p521_point_t *D_sum = p521_point_new(ctx);
     p521_point_t *E_msm = p521_point_new(ctx);
     p521_point_t *R     = p521_point_new(ctx);
@@ -334,6 +359,16 @@ static p521_status_t frost_prepare_session(p521_ctx_t *ctx,
         }
         if (i > 0 && sess_out->sorted[i].id == sess_out->sorted[i - 1].id) {
             st = P521_ERR_DUPLICATE_ID;
+            goto cleanup;
+        }
+    }
+
+    if (expected_roster_hash) {
+        uint8_t actual[P521_HASH_SIZE];
+        st = frost_roster_hash(actual, group_pubkey, NULL, sess_out->sorted, n_commitments);
+        if (st != P521_OK) goto cleanup;
+        if (p521_backend_ct_memcmp(expected_roster_hash, actual, sizeof(actual)) != 0) {
+            st = P521_ERR_ROSTER_MISMATCH;
             goto cleanup;
         }
     }
@@ -989,30 +1024,61 @@ cleanup:
  * FROST 2-Round Signing
  * ============================================================================ */
 
-static p521_status_t frost_nonce_gen_core(
+p521_status_t p521_frost_check_roster(const p521_frost_roster_t *roster) {
+    if (!roster || !roster->signers || roster->n_signers == 0 ||
+        roster->n_signers > P521_FROST_MAX_PARTICIPANTS) {
+        return P521_ERR_INVALID_ARG;
+    }
+    if (roster->coordinator_profile != P521_FROST_PROFILE_ID) return P521_ERR_PROFILE_MISMATCH;
+    uint32_t prev = 0;
+    for (size_t i = 0; i < roster->n_signers; ++i) {
+        const p521_frost_signer_t *signer = &roster->signers[i];
+        if (signer->profile != P521_FROST_PROFILE_ID) return P521_ERR_PROFILE_MISMATCH;
+        if (signer->id == 0 || signer->id < prev) return P521_ERR_INVALID_ARG;
+        if (signer->id == prev) return P521_ERR_DUPLICATE_ID;
+        prev = signer->id;
+    }
+    return P521_OK;
+}
+
+static p521_status_t frost_nonce_preflight(
     p521_ctx_t *ctx,
     p521_frost_secnonce_t *secnonce_out,
     p521_frost_commitment_t *commitment_out,
     const p521_frost_key_share_t *key_share,
-    const uint8_t rand64[P521_AUX_RAND_SIZE]) {
-    if (!ctx || !secnonce_out || !commitment_out || !key_share || !rand64 ||
+    const p521_frost_roster_t *roster) {
+    if (secnonce_out) p521_backend_memzero(secnonce_out, sizeof(*secnonce_out));
+    if (commitment_out) memset(commitment_out, 0, sizeof(*commitment_out));
+    if (!ctx || !secnonce_out || !commitment_out || !key_share ||
         key_share->id == 0 || key_share->threshold == 0 ||
         key_share->threshold > key_share->max_signers ||
         key_share->max_signers > P521_FROST_MAX_PARTICIPANTS) {
         return P521_ERR_INVALID_ARG;
     }
+    p521_status_t st = p521_frost_check_roster(roster);
+    if (st != P521_OK) return st;
+    if (roster->n_signers < key_share->threshold || roster->n_signers > key_share->max_signers) {
+        return P521_ERR_THRESHOLD;
+    }
+    for (size_t i = 0; i < roster->n_signers; ++i) {
+        if (roster->signers[i].id == key_share->id) return P521_OK;
+    }
+    return P521_ERR_ROSTER_MISMATCH;
+}
 
-    memset(secnonce_out, 0, sizeof(*secnonce_out));
-    memset(commitment_out, 0, sizeof(*commitment_out));
-
+static p521_status_t frost_nonce_gen_core(
+    p521_ctx_t *ctx,
+    p521_frost_secnonce_t *secnonce_out,
+    p521_frost_commitment_t *commitment_out,
+    const p521_frost_key_share_t *key_share,
+    const p521_frost_roster_t *roster,
+    const uint8_t rand64[P521_AUX_RAND_SIZE]) {
     if (p521_seckey_verify(ctx, key_share->secret_share) != P521_OK) {
         return P521_ERR_INVALID_KEY;
     }
-    if (p521_pubkey_verify(ctx, key_share->group_pubkey) != P521_OK) {
-        return P521_ERR_INVALID_POINT;
-    }
+    p521_status_t st = p521_pubkey_verify(ctx, key_share->group_pubkey);
+    if (st != P521_OK) return st;
 
-    p521_status_t st = P521_ERR_BACKEND;
     p521_scalar_t k[2];
     memset(k, 0, sizeof(k));
     p521_point_t *P[2] = { p521_point_new(ctx), p521_point_new(ctx) };
@@ -1046,10 +1112,14 @@ static p521_status_t frost_nonce_gen_core(
         goto cleanup;
     }
 
+    st = frost_roster_hash(secnonce_out->roster_hash, key_share->group_pubkey,
+                           roster->signers, NULL, roster->n_signers);
+    if (st != P521_OK) goto cleanup;
     memcpy(secnonce_out->hiding_pub, commitment_out->hiding, P521_PUBKEY_SIZE);
     memcpy(secnonce_out->binding_pub, commitment_out->binding, P521_PUBKEY_SIZE);
     secnonce_out->id = key_share->id;
     secnonce_out->magic = P521_FROST_SECNONCE_MAGIC;
+    commitment_out->profile = P521_FROST_PROFILE_ID;
     commitment_out->id = key_share->id;
     st = P521_OK;
 
@@ -1071,8 +1141,12 @@ p521_status_t p521_frost_nonce_gen_internal_det(
     p521_frost_secnonce_t *secnonce_out,
     p521_frost_commitment_t *commitment_out,
     const p521_frost_key_share_t *key_share,
+    const p521_frost_roster_t *roster,
     const uint8_t rand64[P521_AUX_RAND_SIZE]) {
-    return frost_nonce_gen_core(ctx, secnonce_out, commitment_out, key_share, rand64);
+    p521_status_t st = frost_nonce_preflight(ctx, secnonce_out, commitment_out, key_share, roster);
+    if (st != P521_OK) return st;
+    if (!rand64) return P521_ERR_INVALID_ARG;
+    return frost_nonce_gen_core(ctx, secnonce_out, commitment_out, key_share, roster, rand64);
 }
 #endif
 
@@ -1080,16 +1154,15 @@ p521_status_t p521_frost_nonce_gen(p521_ctx_t *ctx,
                                    p521_frost_secnonce_t *secnonce_out,
                                    p521_frost_commitment_t *commitment_out,
                                    const p521_frost_key_share_t *key_share,
+                                   const p521_frost_roster_t *roster,
                                    const uint8_t aux_rand[P521_AUX_RAND_SIZE]) {
-    if (!ctx || !secnonce_out || !commitment_out || !key_share) {
-        return P521_ERR_INVALID_ARG;
-    }
+    p521_status_t st = frost_nonce_preflight(ctx, secnonce_out, commitment_out, key_share, roster);
+    if (st != P521_OK) return st;
 
     uint8_t rand_buf[P521_AUX_RAND_SIZE];
-    p521_status_t st = p521_backend_rand_bytes(rand_buf, sizeof(rand_buf));
+    st = p521_backend_rand_bytes(rand_buf, sizeof(rand_buf));
     if (st != P521_OK) {
-        p521_backend_memzero(secnonce_out, sizeof(*secnonce_out));
-        p521_backend_memzero(commitment_out, sizeof(*commitment_out));
+        p521_backend_memzero(rand_buf, sizeof(rand_buf));
         return st;
     }
     if (aux_rand) {
@@ -1099,7 +1172,7 @@ p521_status_t p521_frost_nonce_gen(p521_ctx_t *ctx,
     }
 
     st = frost_nonce_gen_core(ctx, secnonce_out, commitment_out,
-                              key_share, rand_buf);
+                              key_share, roster, rand_buf);
     p521_backend_memzero(rand_buf, sizeof(rand_buf));
     return st;
 }
@@ -1169,13 +1242,14 @@ cleanup:
     return st;
 }
 
-p521_status_t p521_frost_sign_share(p521_ctx_t *ctx,
-                                    p521_frost_sig_share_t *sig_share_out,
-                                    p521_frost_secnonce_t *secnonce,
-                                    const p521_frost_key_share_t *key_share,
-                                    const p521_frost_commitment_t *commitments,
-                                    size_t n_commitments,
-                                    const uint8_t *msg, size_t msg_len) {
+static p521_status_t frost_sign_share_core(p521_ctx_t *ctx,
+                                           p521_frost_sig_share_t *sig_share_out,
+                                           p521_frost_secnonce_t *secnonce,
+                                           const p521_frost_key_share_t *key_share,
+                                           const p521_frost_commitment_t *commitments,
+                                           size_t n_commitments,
+                                           const uint8_t *msg, size_t msg_len,
+                                           int verify) {
     if (!secnonce) {
         return P521_ERR_INVALID_ARG;
     }
@@ -1218,7 +1292,7 @@ p521_status_t p521_frost_sign_share(p521_ctx_t *ctx,
     memset(&tmp, 0, sizeof(tmp));
 
     st = frost_prepare_session(ctx, commitments, n_commitments, key_share->group_pubkey,
-                               msg, msg_len, &sess);
+                               msg, msg_len, local_sn.roster_hash, &sess);
     if (st != P521_OK) goto cleanup;
 
     /* RFC 9591 §5.2: verify signer's own (D_i, E_i) appears unmodified in commitments */
@@ -1261,12 +1335,12 @@ p521_status_t p521_frost_sign_share(p521_ctx_t *ctx,
         goto cleanup;
     }
 
+    sig_share_out->profile = P521_FROST_PROFILE_ID;
     sig_share_out->id = key_share->id;
     st = p521_scalar_to_bytes(ctx, sig_share_out->share, &z_i);
     if (st != P521_OK) goto cleanup;
 
-    /* Self-verify share before returning (fault & corrupted-key_share defense) */
-    {
+    if (verify) {
         p521_frost_pub_share_t self_ps;
         self_ps.id = key_share->id;
         memcpy(self_ps.public_share, key_share->public_share, P521_PUBKEY_SIZE);
@@ -1289,6 +1363,28 @@ cleanup:
     return st;
 }
 
+p521_status_t p521_frost_sign_share(p521_ctx_t *ctx,
+                                    p521_frost_sig_share_t *sig_share_out,
+                                    p521_frost_secnonce_t *secnonce,
+                                    const p521_frost_key_share_t *key_share,
+                                    const p521_frost_commitment_t *commitments,
+                                    size_t n_commitments,
+                                    const uint8_t *msg, size_t msg_len) {
+    return frost_sign_share_core(ctx, sig_share_out, secnonce, key_share, commitments,
+                                 n_commitments, msg, msg_len, 0);
+}
+
+p521_status_t p521_frost_sign_share_and_verify(p521_ctx_t *ctx,
+                                               p521_frost_sig_share_t *sig_share_out,
+                                               p521_frost_secnonce_t *secnonce,
+                                               const p521_frost_key_share_t *key_share,
+                                               const p521_frost_commitment_t *commitments,
+                                               size_t n_commitments,
+                                               const uint8_t *msg, size_t msg_len) {
+    return frost_sign_share_core(ctx, sig_share_out, secnonce, key_share, commitments,
+                                 n_commitments, msg, msg_len, 1);
+}
+
 p521_status_t p521_frost_verify_share(p521_ctx_t *ctx,
                                       const p521_frost_sig_share_t *sig_share,
                                       const p521_frost_pub_share_t *pub_share,
@@ -1301,9 +1397,10 @@ p521_status_t p521_frost_verify_share(p521_ctx_t *ctx,
         return P521_ERR_INVALID_ARG;
     }
 
+    if (sig_share->profile != P521_FROST_PROFILE_ID) return P521_ERR_PROFILE_MISMATCH;
     frost_prepared_session_t sess;
     p521_status_t st = frost_prepare_session(ctx, commitments, n_commitments, group_pubkey,
-                                             msg, msg_len, &sess);
+                                             msg, msg_len, NULL, &sess);
     if (st != P521_OK) return st;
 
     st = frost_verify_share_prepared(ctx, sig_share, pub_share, group_pubkey, &sess);
@@ -1352,7 +1449,7 @@ p521_status_t p521_frost_aggregate(p521_ctx_t *ctx,
     }
 
     st = frost_prepare_session(ctx, commitments, n_commitments, group_pubkey,
-                               msg, msg_len, &sess);
+                               msg, msg_len, NULL, &sess);
     if (st != P521_OK) goto cleanup;
 
     p521_scalar_from_u64(&z_acc, 0);
@@ -1360,6 +1457,10 @@ p521_status_t p521_frost_aggregate(p521_ctx_t *ctx,
     share_ids = calloc(n_shares, sizeof(*share_ids));
     if (!share_ids) { st = P521_ERR_ALLOC; goto cleanup; }
     for (size_t i = 0; i < n_shares; ++i) {
+        if (sig_shares[i].profile != P521_FROST_PROFILE_ID) {
+            st = P521_ERR_PROFILE_MISMATCH;
+            goto cleanup;
+        }
         share_ids[i].id = sig_shares[i].id;
         share_ids[i].idx = i;
     }

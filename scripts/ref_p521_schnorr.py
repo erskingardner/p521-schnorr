@@ -53,7 +53,9 @@ def point_add(P1, P2):
 
 
 def point_mul(k: int, pt):
-    k %= N
+    # Keep the full multiplier so the order check really evaluates [N]G.
+    if k < 0:
+        return point_mul(-k, point_neg(pt))
     res = None
     addend = pt
     while k:
@@ -145,8 +147,12 @@ def xonly_tweak_pubkey(pk_x: bytes, tweak: int):
 
 
 def bip32_master(seed: bytes):
+    if len(seed) < 16:
+        raise ValueError("A seed must contain at least 16 bytes")
     I = tagged_shake256("P521/BIP32/master", seed, 162)
     sk = int.from_bytes(I[:98], "big") % N
+    if sk == 0:
+        raise ValueError("Invalid master key")
     cc = I[98:]
     return sk, cc
 
@@ -164,7 +170,10 @@ def bip32_child_priv(sk: int, cc: bytes, idx: int):
         data = pk + struct.pack(">I", idx)
     I = tagged_shake256("P521/BIP32/child", cc + data, 162)
     tweak = int.from_bytes(I[:98], "big") % N
-    return (sk + tweak) % N, I[98:], fp
+    child = (sk + tweak) % N
+    if child == 0:
+        raise ValueError("Invalid child key")
+    return child, I[98:], fp
 
 
 def musig_keyagg_coef(L: bytes, pk2: bytes | None, pk: bytes) -> int:
@@ -290,6 +299,14 @@ def frost_nonce_gen_det(rand64: bytes, secret_share: int):
     return d, e, D, E
 
 
+def frost_roster_hash(group_pk: bytes, signer_ids: list[int]) -> bytes:
+    # Profile 2 uses the group-bound rho formula below. Profile and roster
+    # metadata stay outside the binding-factor input and final signature.
+    ids = b"".join(struct.pack(">I", i) for i in sorted(signer_ids))
+    data = struct.pack(">I", 2) + group_pk + struct.pack(">I", len(signer_ids)) + ids
+    return tagged_shake256("P521/FROST/roster", data, 64)
+
+
 def frost_lagrange(target_id: int, ids: list[int]) -> int:
     num, den = 1, 1
     for j in ids:
@@ -300,24 +317,29 @@ def frost_lagrange(target_id: int, ids: list[int]) -> int:
     return (num * pow(den, -1, N)) % N
 
 
-def frost_sign_and_agg(group_pk: bytes, shares: dict[int, int],
-                       nonces: dict[int, tuple[int, int, bytes, bytes]], msg: bytes):
-    ids = sorted(nonces.keys())
-    B_enc = b"".join(struct.pack(">I", i) + nonces[i][2] + nonces[i][3] for i in ids)
+def frost_session(group_pk: bytes, commitments: dict[int, tuple[bytes, bytes]], msg: bytes):
+    ids = sorted(commitments)
+    B_enc = b"".join(struct.pack(">I", i) + b"".join(commitments[i]) for i in ids)
     rhos = {}
     R = None
     for i in ids:
         rho_in = group_pk + struct.pack(">Q", len(msg)) + msg + B_enc + struct.pack(">I", i)
         rho = tagged_hash_to_scalar("P521/FROST/rho", rho_in)
         rhos[i] = rho
-        Di = point_decompress(nonces[i][2])
-        Ei = point_decompress(nonces[i][3])
+        Di, Ei = map(point_decompress, commitments[i])
         R = point_add(R, point_add(Di, point_mul(rho, Ei)))
     assert R is not None
     r_odd = (R[1] & 1) == 1
     R_x = int_to_bytes66(R[0])
     c = tagged_hash_to_scalar("P521/BIP340/challenge", R_x + group_pk[1:] + msg)
+    return rhos, r_odd, R_x, c
 
+
+def frost_sign_and_agg(group_pk: bytes, shares: dict[int, int],
+                       nonces: dict[int, tuple[int, int, bytes, bytes]], msg: bytes):
+    commitments = {i: (D, E) for i, (_, _, D, E) in nonces.items()}
+    rhos, r_odd, R_x, c = frost_session(group_pk, commitments, msg)
+    ids = sorted(nonces)
     z_shares = {}
     z_sum = 0
     for i in ids:
@@ -337,6 +359,12 @@ def frost_sign_and_agg(group_pk: bytes, shares: dict[int, int],
 
 
 if __name__ == "__main__":
+    if not __debug__:
+        raise SystemExit("Run without -O so reference assertions are enabled")
+    assert (Gy * Gy - Gx**3 - A * Gx - B) % P == 0
+    assert point_mul(N, G) is None
+    assert point_mul(N - 1, G) == point_neg(G)
+
     # Vector 1: Schnorr
     sk1 = 0x123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0
     aux1 = bytes(range(64))
@@ -435,6 +463,7 @@ if __name__ == "__main__":
         "MUSIG_DUP_PSIG1": musig_psigs[1].hex(),
         "MUSIG_DUP_PSIG2": musig_psigs[2].hex(),
         "MUSIG_DUP_SIG": musig_sig.hex(),
+        "FROST_ROSTER": frost_roster_hash(frost_group_pk, [1, 3]).hex(),
         "FROST_SHARE1": int_to_bytes66(frost_shares[1]).hex(),
         "FROST_SHARE3": int_to_bytes66(frost_shares[3]).hex(),
         "FROST_Z1": frost_zshares[1].hex(),
@@ -455,9 +484,11 @@ if __name__ == "__main__":
     if "--verify-c-tests" in sys.argv[1:]:
         repo_root = pathlib.Path(__file__).resolve().parent.parent
         c_src = (repo_root / "tests" / "test_all.c").read_text(encoding="utf-8")
-        # Join adjacent C string literals ("abc"\n"def" -> "abcdef") for exact hex checks
-        joined = re.sub(r'"\s+"', "", c_src).lower()
-        missing = [name for name, hexval in vectors.items() if hexval.lower() not in joined]
+        # Count complete fixture values only. CTest checks the results at runtime.
+        joined = re.sub(r'"\s+"', "", c_src)
+        fixtures = {v.lower() for v in re.findall(
+            r'hex_to_bytes\([^;]+?,\s*"([0-9a-fA-F]+)"\s*\);', joined)}
+        missing = [name for name, hexval in vectors.items() if hexval.lower() not in fixtures]
         if missing:
             raise SystemExit(f"KAT drift: vectors missing from tests/test_all.c: {missing}")
-        print("Verified all 27 KAT hex vectors match tests/test_all.c.")
+        print(f"Found all {len(vectors)} KAT hex values in C fixtures.")

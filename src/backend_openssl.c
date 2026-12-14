@@ -707,8 +707,19 @@ p521_status_t p521_backend_shake256_final(p521_shake_ctx_t *s, uint8_t *out, siz
  * Point Operations (NIST P-521)
  * ============================================================================ */
 
+#if defined(P521_INTERNAL_TESTING)
+static _Thread_local size_t point_alloc_countdown;
+
+void p521_test_fail_nth_point_alloc(size_t n) {
+    point_alloc_countdown = n;
+}
+#endif
+
 p521_point_t *p521_point_new(p521_ctx_t *ctx) {
     if (!ctx) return NULL;
+#if defined(P521_INTERNAL_TESTING)
+    if (point_alloc_countdown && --point_alloc_countdown == 0) return NULL;
+#endif
     p521_point_t *p = calloc(1, sizeof(*p));
     if (!p) return NULL;
     pt521_set_inf(&p->pt);

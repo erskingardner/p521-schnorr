@@ -1,5 +1,14 @@
 cmake_minimum_required(VERSION 3.16)
-project(p521_schnorr VERSION 0.1.0 LANGUAGES C)
+project(p521_schnorr VERSION 0.2.0 LANGUAGES C)
+include(GNUInstallDirs)
+
+# The public header also works without CMake. Never package a stale version.
+set(P521_HEADER "${CMAKE_CURRENT_SOURCE_DIR}/include/p521_schnorr.h")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${P521_HEADER}")
+file(STRINGS "${P521_HEADER}" P521_VERSION_LINE REGEX "^#define P521_SCHNORR_VERSION ")
+if(NOT P521_VERSION_LINE STREQUAL "#define P521_SCHNORR_VERSION \"${PROJECT_VERSION}\"")
+    message(FATAL_ERROR "p521_schnorr.h and CMake project versions differ")
+endif()
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -36,15 +45,22 @@ set(P521_SOURCES
 )
 
 add_library(p521_schnorr STATIC ${P521_SOURCES})
-set_target_properties(p521_schnorr PROPERTIES POSITION_INDEPENDENT_CODE ON)
+set_target_properties(p521_schnorr PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    PUBLIC_HEADER "${P521_HEADER}"
+)
 target_include_directories(p521_schnorr
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-        $<INSTALL_INTERFACE:include>
+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 target_link_libraries(p521_schnorr PRIVATE p521_crypto_dep)
+install(TARGETS p521_schnorr
+    ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+    PUBLIC_HEADER DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+)
 
 set(P521_WARN_AND_HARDEN_FLAGS
     -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wstrict-prototypes
@@ -100,6 +116,22 @@ if(P521_BUILD_TESTS)
         endif()
     endif()
     add_test(NAME p521_schnorr_unit COMMAND test_p521_schnorr)
+
+    # Exercise the shipped archive separately from the deterministic test objects.
+    find_package(Python3 3.10 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_executable(p521_archive_vectors tests/archive_vectors.c)
+        target_include_directories(p521_archive_vectors PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        target_link_libraries(p521_archive_vectors PRIVATE p521_schnorr)
+        if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+            target_compile_options(p521_archive_vectors PRIVATE ${P521_WARN_AND_HARDEN_FLAGS})
+        endif()
+        add_test(NAME p521_archive_crosscheck
+            COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/verification/check_archive.py"
+                    $<TARGET_FILE:p521_archive_vectors>)
+    else()
+        message(STATUS "Python 3.10+ unavailable, skipping archive cross-check")
+    endif()
 endif()
 
 if(P521_BUILD_FUZZERS)

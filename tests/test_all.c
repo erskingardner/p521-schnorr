@@ -23,6 +23,14 @@
         }                                                                        \
     } while (0)
 
+static int all_zero(const void *buf, size_t len) {
+    const unsigned char *p = buf;
+    for (size_t i = 0; i < len; ++i) {
+        if (p[i] != 0) return 0;
+    }
+    return 1;
+}
+
 static void hex_to_bytes(uint8_t *out, size_t out_len, const char *hex) {
     CHECK(strlen(hex) == out_len * 2);
     for (size_t i = 0; i < out_len; ++i) {
@@ -140,6 +148,7 @@ static void test_keys_and_points(p521_ctx_t *ctx) {
         "P521/MuSig/nonce",
         "P521/MuSig/noncecoef",
         "P521/FROST/nonce",
+        "P521/FROST/roster",
         "P521/FROST/rho",
         "P521/FROST/dkg_pop",
         "P521/BIP32/master",
@@ -223,19 +232,11 @@ static void test_keys_and_points(p521_ctx_t *ctx) {
     bad_x[0] = 0x02; /* top 7 bits non-zero */
     CHECK(p521_xonly_pubkey_verify(ctx, bad_x) == P521_ERR_INVALID_POINT);
 
-    /* p - 1 is canonical (< p); find a canonical x < p that is NOT on the curve
-     * and verify OpenSSL's thread-local ERR stack remains completely clean! */
+    /* At x = 3 the curve RHS is a quadratic non-residue (independent Python check). */
     ERR_clear_error();
     uint8_t non_curve_x[P521_XONLY_PUBKEY_SIZE] = {0};
-    int saw_non_residue = 0;
-    for (uint8_t cand = 1; cand < 32; ++cand) {
-        non_curve_x[P521_XONLY_PUBKEY_SIZE - 1] = cand;
-        if (p521_xonly_pubkey_verify(ctx, non_curve_x) == P521_ERR_INVALID_POINT) {
-            saw_non_residue = 1;
-            break;
-        }
-    }
-    CHECK(saw_non_residue == 1);
+    non_curve_x[P521_XONLY_PUBKEY_SIZE - 1] = 3;
+    CHECK(p521_xonly_pubkey_verify(ctx, non_curve_x) == P521_ERR_INVALID_POINT);
     CHECK(ERR_peek_error() == 0);
 
     /* Pre-existing caller errors on OpenSSL's queue must be preserved undisturbed */
@@ -246,6 +247,10 @@ static void test_keys_and_points(p521_ctx_t *ctx) {
     CHECK(sentinel_err != 0);
     CHECK(p521_xonly_pubkey_verify(ctx, non_curve_x) == P521_ERR_INVALID_POINT);
     CHECK(p521_pubkey_verify(ctx, pk) == P521_OK);
+    uint8_t digest[P521_HASH_SIZE];
+    CHECK(p521_tagged_hash("P521/BIP340/aux", pk, sizeof(pk), digest, sizeof(digest)) == P521_OK);
+    CHECK(p521_seckey_generate(ctx, kp_sk) == P521_OK);
+    p521_memzero(kp_sk, sizeof(kp_sk));
     CHECK(ERR_peek_error() == sentinel_err);
     CHECK(ERR_peek_last_error() == sentinel_err);
     ERR_clear_error();
@@ -428,6 +433,26 @@ static void test_schnorr(p521_ctx_t *ctx) {
     CHECK(p521_keypair_create(ctx, &kp1, sk1) == P521_OK);
     CHECK(p521_schnorr_sign_keypair(ctx, sig1_kp, msg1, msg1_len, &kp1, aux1) == P521_OK);
     CHECK(memcmp(sig1_kp, expected_sig1, P521_SIG_SIZE) == 0);
+
+    /* Self-verification must finish before writing to overlapping message storage. */
+    memcpy(sig1_kp, msg1, msg1_len);
+    CHECK(p521_schnorr_sign_and_verify(ctx, sig1_kp, sig1_kp, msg1_len, sk1, aux1) == P521_OK);
+    CHECK(memcmp(sig1_kp, expected_sig1, P521_SIG_SIZE) == 0);
+    memcpy(sig1_kp, msg1, msg1_len);
+    CHECK(p521_schnorr_sign_keypair_and_verify(ctx, sig1_kp, sig1_kp, msg1_len, &kp1, aux1) == P521_OK);
+    CHECK(memcmp(sig1_kp, expected_sig1, P521_SIG_SIZE) == 0);
+
+    /* Each signer allocates a public point and R. Only self-checks need a third. */
+    p521_test_fail_nth_point_alloc(3);
+    CHECK(p521_schnorr_sign(ctx, sig1_kp, msg1, msg1_len, sk1, aux1) == P521_OK);
+    p521_test_fail_nth_point_alloc(3);
+    CHECK(p521_schnorr_sign_and_verify(ctx, sig1_kp, msg1, msg1_len, sk1, aux1) == P521_ERR_ALLOC);
+    CHECK(all_zero(sig1_kp, sizeof(sig1_kp)));
+    p521_test_fail_nth_point_alloc(3);
+    CHECK(p521_schnorr_sign_keypair(ctx, sig1_kp, msg1, msg1_len, &kp1, aux1) == P521_OK);
+    p521_test_fail_nth_point_alloc(3);
+    CHECK(p521_schnorr_sign_keypair_and_verify(ctx, sig1_kp, msg1, msg1_len, &kp1, aux1) == P521_ERR_ALLOC);
+    CHECK(all_zero(sig1_kp, sizeof(sig1_kp)));
     p521_memzero(&kp1, sizeof(kp1));
 
     uint8_t sk2_odd[P521_SCALAR_SIZE];
@@ -443,7 +468,7 @@ static void test_schnorr(p521_ctx_t *ctx) {
     CHECK(memcmp(sig2_a, sig2_b, P521_SIG_SIZE) == 0);
     CHECK(p521_schnorr_verify(ctx, sig2_b, msg1, msg1_len, kp2_odd.pubkey + 1) == P521_OK);
 
-    /* Corrupted / mismatched p521_keypair_t must be rejected by sign_keypair & tweak_add */
+    /* Checked signing detects inconsistent cached keys. Both modes validate encodings. */
     {
         uint8_t bad_sig[P521_SIG_SIZE];
         uint8_t zero_tw[P521_SCALAR_SIZE] = {0};
@@ -452,26 +477,28 @@ static void test_schnorr(p521_ctx_t *ctx) {
         p521_keypair_t mismatch_kp;
         CHECK(p521_keypair_create(ctx, &mismatch_kp, sk1) == P521_OK);
         memcpy(mismatch_kp.pubkey, kp2_odd.pubkey, P521_PUBKEY_SIZE);
-        CHECK(p521_schnorr_sign_keypair(ctx, bad_sig, msg1, msg1_len, &mismatch_kp, aux1) == P521_ERR_INVALID_KEY);
+        memset(bad_sig, 0xA5, sizeof(bad_sig));
+        CHECK(p521_schnorr_sign_keypair_and_verify(ctx, bad_sig, msg1, msg1_len,
+                                                   &mismatch_kp, aux1) == P521_ERR_INVALID_KEY);
+        CHECK(all_zero(bad_sig, sizeof(bad_sig)));
         /* Even a zero tweak on a mismatched keypair must fail and wipe keypair */
         CHECK(p521_keypair_xonly_tweak_add(ctx, &mismatch_kp, zero_tw) == P521_ERR_INVALID_KEY);
+        CHECK(all_zero(&mismatch_kp, sizeof(mismatch_kp)));
 
         /* 2. Flipped parity byte (0x03 -> 0x02) on kp2_odd -> must fail with INVALID_KEY */
         p521_keypair_t bad_par_kp = kp2_odd;
         bad_par_kp.pubkey[0] = 0x02U;
-        CHECK(p521_schnorr_sign_keypair(ctx, bad_sig, msg1, msg1_len, &bad_par_kp, aux1) == P521_ERR_INVALID_KEY);
+        CHECK(p521_schnorr_sign_keypair_and_verify(ctx, bad_sig, msg1, msg1_len,
+                                                   &bad_par_kp, aux1) == P521_ERR_INVALID_KEY);
         CHECK(p521_keypair_xonly_tweak_add(ctx, &bad_par_kp, zero_tw) == P521_ERR_INVALID_KEY);
 
         /* 3. Canonical off-curve x coordinate in keypair.pubkey -> must fail with INVALID_KEY */
         p521_keypair_t off_curve_kp = kp2_odd;
         memset(off_curve_kp.pubkey + 1, 0, P521_XONLY_PUBKEY_SIZE);
-        for (uint8_t cand = 1; cand < 32; ++cand) {
-            off_curve_kp.pubkey[P521_PUBKEY_SIZE - 1] = cand;
-            if (p521_pubkey_verify(ctx, off_curve_kp.pubkey) == P521_ERR_INVALID_POINT) {
-                break;
-            }
-        }
+        off_curve_kp.pubkey[P521_PUBKEY_SIZE - 1] = 3;
         CHECK(p521_schnorr_sign_keypair(ctx, bad_sig, msg1, msg1_len, &off_curve_kp, aux1) == P521_ERR_INVALID_KEY);
+        CHECK(p521_schnorr_sign_keypair_and_verify(ctx, bad_sig, msg1, msg1_len,
+                                                   &off_curve_kp, aux1) == P521_ERR_INVALID_KEY);
         p521_memzero(&off_curve_kp, sizeof(off_curve_kp));
     }
     p521_memzero(&kp2_odd, sizeof(kp2_odd));
@@ -489,6 +516,8 @@ static void test_schnorr(p521_ctx_t *ctx) {
     uint8_t empty_sig[P521_SIG_SIZE];
     CHECK(p521_schnorr_sign(ctx, empty_sig, (const uint8_t *)"", 0, sk1, NULL) == P521_OK);
     CHECK(p521_schnorr_verify(ctx, empty_sig, (const uint8_t *)"", 0, pk1 + 1) == P521_OK);
+    CHECK(p521_schnorr_sign_and_verify(ctx, empty_sig, NULL, 0, sk1, NULL) == P521_OK);
+    CHECK(p521_schnorr_verify(ctx, empty_sig, NULL, 0, pk1 + 1) == P521_OK);
 
     /* Batch verification (0, 1, and 16 signatures -> exercises w=5 signed-digit Pippenger) */
     enum { BATCH_N = 16 };
@@ -571,7 +600,16 @@ static void test_tweaking(p521_ctx_t *ctx) {
     CHECK(p521_xonly_pubkey_tweak_add(ctx, inf_xpk, NULL, xpk2_in, sk2) == P521_ERR_INVALID_POINT);
     CHECK(p521_keypair_create(ctx, &kp2, sk2) == P521_OK);
     CHECK(p521_keypair_xonly_tweak_add(ctx, &kp2, sk2) == P521_ERR_INVALID_KEY);
-    p521_memzero(&kp2, sizeof(kp2));
+    CHECK(all_zero(&kp2, sizeof(kp2)));
+    CHECK(p521_keypair_create(ctx, &kp2, sk2) == P521_OK);
+    CHECK(p521_keypair_xonly_tweak_add(ctx, &kp2, NULL) == P521_ERR_INVALID_ARG);
+    CHECK(all_zero(&kp2, sizeof(kp2)));
+    for (size_t i = 1; i <= 3; ++i) {
+        CHECK(p521_keypair_create(ctx, &kp2, sk2) == P521_OK);
+        p521_test_fail_nth_point_alloc(i);
+        CHECK(p521_keypair_xonly_tweak_add(ctx, &kp2, tw_scalar) == P521_ERR_ALLOC);
+        CHECK(all_zero(&kp2, sizeof(kp2)));
+    }
 
     for (int trial = 0; trial < 8; ++trial) {
         uint8_t sk[P521_SCALAR_SIZE], tweak[P521_SCALAR_SIZE];
@@ -643,6 +681,23 @@ static void test_musig2(p521_ctx_t *ctx) {
         CHECK(ka_dup.has_pk2 == 1);
         CHECK(memcmp(ka_dup.pk2, pk2, P521_PUBKEY_SIZE) == 0);
 
+        /* An odd aggregate entering the x-only step must negate both accumulators. */
+        p521_musig_keyagg_t odd_ka = ka_dup;
+        uint8_t small[P521_SCALAR_SIZE] = {0};
+        int odd = -1;
+        small[P521_SCALAR_SIZE - 1] = 2;
+        CHECK(p521_musig_keyagg_tweak(ctx, &odd_ka, NULL, &odd, small, 0) == P521_OK);
+        CHECK(odd == 1);
+        small[P521_SCALAR_SIZE - 1] = 7;
+        CHECK(p521_musig_keyagg_tweak(ctx, &odd_ka, NULL, &odd, small, 1) == P521_OK);
+        CHECK(odd == 1);
+        small[P521_SCALAR_SIZE - 1] = 5;
+        CHECK(memcmp(odd_ka.tacc, small, sizeof(small)) == 0);
+        hex_to_bytes(small, sizeof(small),
+            "01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa"
+            "51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386408");
+        CHECK(memcmp(odd_ka.gacc, small, sizeof(small)) == 0);
+
         uint8_t tw_plain[P521_SCALAR_SIZE], tw_xonly[P521_SCALAR_SIZE];
         uint8_t expected_dup_Q[P521_PUBKEY_SIZE], expected_dup_sig[P521_SIG_SIZE];
         uint8_t expected_dup_psigs[3][P521_MUSIG_PARTIAL_SIZE];
@@ -703,7 +758,12 @@ static void test_musig2(p521_ctx_t *ctx) {
         uint8_t d_psigs[3][P521_MUSIG_PARTIAL_SIZE];
         const uint8_t *d_psig_ptrs[3] = { d_psigs[0], d_psigs[1], d_psigs[2] };
         for (size_t i = 0; i < 3; ++i) {
-            CHECK(p521_musig_partial_sign(ctx, d_psigs[i], &d_sn[i], d_sks[i], &ka_dup, &d_sess) == P521_OK);
+            /* Both types of signer interoperate in a single aggregate. */
+            p521_status_t st = (i == 0)
+                ? p521_musig_partial_sign_and_verify(ctx, d_psigs[i], &d_sn[i], d_sks[i], &ka_dup, &d_sess)
+                : p521_musig_partial_sign(ctx, d_psigs[i], &d_sn[i], d_sks[i], &ka_dup, &d_sess);
+            CHECK(st == P521_OK);
+            CHECK(all_zero(&d_sn[i], sizeof(d_sn[i])));
             CHECK(memcmp(d_psigs[i], expected_dup_psigs[i], P521_MUSIG_PARTIAL_SIZE) == 0);
             CHECK(p521_musig_partial_sig_verify(ctx, d_psigs[i], d_pn[i], pks_dup[i], &ka_dup, &d_sess) == P521_OK);
         }
@@ -768,6 +828,14 @@ static void test_musig2(p521_ctx_t *ctx) {
     uint8_t pubnonces[N_SIGNERS][P521_MUSIG_PUBNONCE_SIZE];
     const uint8_t *pn_ptrs[N_SIGNERS];
 
+    /* Two nonce points precede public-key validation and key derivation. */
+    for (size_t i = 3; i <= 4; ++i) {
+        p521_test_fail_nth_point_alloc(i);
+        CHECK(p521_musig_nonce_gen(ctx, &secnonces[0], pubnonces[0], NULL, sks[0], pks[0],
+                                   agg_xpk, msg, sizeof(msg) - 1, NULL, 0) == P521_ERR_ALLOC);
+        CHECK(all_zero(&secnonces[0], sizeof(secnonces[0])));
+    }
+
     for (size_t i = 0; i < N_SIGNERS; ++i) {
         CHECK(p521_musig_nonce_gen(ctx, &secnonces[i], pubnonces[i],
                                    NULL, sks[i], pks[i], agg_xpk,
@@ -779,12 +847,17 @@ static void test_musig2(p521_ctx_t *ctx) {
     CHECK(p521_musig_nonce_agg(ctx, aggnonce, pn_ptrs, N_SIGNERS) == P521_OK);
 
     p521_musig_session_t session;
+    p521_test_fail_nth_point_alloc(5); /* aggregate key validation */
+    CHECK(p521_musig_nonce_process(ctx, &session, aggnonce, msg, sizeof(msg) - 1, &keyagg) == P521_ERR_ALLOC);
     CHECK(p521_musig_nonce_process(ctx, &session, aggnonce, msg, sizeof(msg) - 1, &keyagg) == P521_OK);
 
     uint8_t psigs[N_SIGNERS][P521_MUSIG_PARTIAL_SIZE];
     const uint8_t *psig_ptrs[N_SIGNERS];
     for (size_t i = 0; i < N_SIGNERS; ++i) {
+        /* Sign-only allocates the signer's public key, then stops. */
+        p521_test_fail_nth_point_alloc(2);
         CHECK(p521_musig_partial_sign(ctx, psigs[i], &secnonces[i], sks[i], &keyagg, &session) == P521_OK);
+        p521_test_fail_nth_point_alloc(0);
         /* Reusing the same secnonce MUST fail with P521_ERR_NONCE_REUSED */
         uint8_t dummy[P521_MUSIG_PARTIAL_SIZE];
         CHECK(p521_musig_partial_sign(ctx, dummy, &secnonces[i], sks[i], &keyagg, &session) == P521_ERR_NONCE_REUSED);
@@ -793,10 +866,15 @@ static void test_musig2(p521_ctx_t *ctx) {
         psig_ptrs[i] = psigs[i];
     }
 
+    p521_test_fail_nth_point_alloc(7); /* session key validation */
+    CHECK(p521_musig_partial_sig_verify(ctx, psigs[0], pubnonces[0], pks[0], &keyagg, &session) == P521_ERR_ALLOC);
+    uint8_t bad_final_sig[P521_SIG_SIZE];
+    p521_test_fail_nth_point_alloc(3);
+    CHECK(p521_musig_partial_sig_agg(ctx, bad_final_sig, &session, psig_ptrs, N_SIGNERS) == P521_ERR_ALLOC);
+
     /* Corrupted partial sig must fail verification AND must fail partial_sig_agg */
     psigs[1][0] ^= 0x01;
     CHECK(p521_musig_partial_sig_verify(ctx, psigs[1], pubnonces[1], pks[1], &keyagg, &session) == P521_ERR_VERIFY_FAILED);
-    uint8_t bad_final_sig[P521_SIG_SIZE];
     CHECK(p521_musig_partial_sig_agg(ctx, bad_final_sig, &session, psig_ptrs, N_SIGNERS) == P521_ERR_VERIFY_FAILED);
     psigs[1][0] ^= 0x01;
 
@@ -819,20 +897,37 @@ static void test_musig2(p521_ctx_t *ctx) {
     CHECK(p521_musig_nonce_gen(ctx, &sn2, pn2, static_rand, sks[0], pks[0],
                                NULL, NULL, 0, NULL, 0) == P521_OK);
     CHECK(memcmp(pn1, pn2, P521_MUSIG_PUBNONCE_SIZE) != 0);
-    p521_memzero(&sn2, sizeof(sn2));
+    /* A different cached public nonce must fail the optional partial self-check. */
+    memcpy(sn2.pubnonce, pn1, sizeof(pn1));
+    uint8_t dummy_psig[P521_MUSIG_PARTIAL_SIZE];
+    memset(dummy_psig, 0xA5, sizeof(dummy_psig));
+    CHECK(p521_musig_partial_sign_and_verify(ctx, dummy_psig, &sn2, sks[0], &keyagg,
+                                            &session) == P521_ERR_VERIFY_FAILED);
+    CHECK(all_zero(&sn2, sizeof(sn2)));
+    CHECK(all_zero(dummy_psig, sizeof(dummy_psig)));
 
     /* Desynchronized keyagg (tweaked after nonce_process) must be rejected & wipe secnonce */
     p521_musig_keyagg_t desync_ka = keyagg;
     CHECK(p521_musig_keyagg_tweak(ctx, &desync_ka, NULL, NULL, tw1, 0) == P521_OK);
-    uint8_t dummy_psig[P521_MUSIG_PARTIAL_SIZE];
     CHECK(p521_musig_partial_sig_verify(ctx, psigs[0], pubnonces[0], pks[0], &desync_ka, &session) == P521_ERR_INVALID_ARG);
     CHECK(p521_musig_partial_sign(ctx, dummy_psig, &sn1, sks[0], &desync_ka, &session) == P521_ERR_INVALID_ARG);
-    CHECK(sn1.magic == 0);
+    CHECK(all_zero(&sn1, sizeof(sn1)));
 
-    /* All-zero aggnonce (R' = O -> R = G fallback) must pass nonce_process & fail partial_sig_agg */
-    uint8_t zero_aggnonce[P521_MUSIG_AGGNONCE_SIZE] = {0};
+    /* Opposite public points cancel in both components, so R falls back to G. */
+    uint8_t opposite[P521_MUSIG_PUBNONCE_SIZE], zero_aggnonce[P521_MUSIG_AGGNONCE_SIZE];
+    memcpy(opposite, pn1, sizeof(opposite));
+    opposite[0] ^= 1U;
+    opposite[P521_PUBKEY_SIZE] ^= 1U;
+    const uint8_t *cancel[2] = { pn1, opposite };
+    CHECK(p521_musig_nonce_agg(ctx, zero_aggnonce, cancel, 2) == P521_OK);
+    CHECK(all_zero(zero_aggnonce, sizeof(zero_aggnonce)));
     p521_musig_session_t inf_sess;
     CHECK(p521_musig_nonce_process(ctx, &inf_sess, zero_aggnonce, msg, sizeof(msg) - 1, &keyagg) == P521_OK);
+    uint8_t one[P521_SCALAR_SIZE] = {0}, gx[P521_XONLY_PUBKEY_SIZE];
+    one[P521_SCALAR_SIZE - 1] = 1;
+    CHECK(p521_xonly_pubkey_create(ctx, gx, NULL, one) == P521_OK);
+    CHECK(memcmp(inf_sess.R_x, gx, sizeof(gx)) == 0);
+    CHECK(inf_sess.r_negated == 0);
     CHECK(p521_musig_partial_sig_agg(ctx, bad_final_sig, &inf_sess, psig_ptrs, N_SIGNERS) == P521_ERR_VERIFY_FAILED);
 }
 
@@ -853,12 +948,19 @@ static void test_frost_sign_subset(p521_ctx_t *ctx,
     p521_frost_commitment_t *comms = calloc(k, sizeof(*comms));
     p521_frost_sig_share_t *sig_shares = calloc(k, sizeof(*sig_shares));
     p521_frost_pub_share_t *sub_pubs = calloc(k, sizeof(*sub_pubs));
-    CHECK(secnonces && comms && sig_shares && sub_pubs);
+    p521_frost_signer_t *signers = calloc(k, sizeof(*signers));
+    CHECK(secnonces && comms && sig_shares && sub_pubs && signers);
+    for (size_t i = 0; i < k; ++i) {
+        signers[i].id = all_shares[subset_idx[i]].id;
+        signers[i].profile = P521_FROST_PROFILE_ID;
+    }
+    const p521_frost_roster_t roster = { P521_FROST_PROFILE_ID, signers, k };
+    CHECK(p521_frost_check_roster(&roster) == P521_OK);
 
     /* Round 1 (intentionally put in reverse order to test sorting) */
     for (size_t i = 0; i < k; ++i) {
         size_t idx = subset_idx[k - 1 - i];
-        CHECK(p521_frost_nonce_gen(ctx, &secnonces[i], &comms[i], &all_shares[idx], NULL) == P521_OK);
+        CHECK(p521_frost_nonce_gen(ctx, &secnonces[i], &comms[i], &all_shares[idx], &roster, NULL) == P521_OK);
         sub_pubs[i] = all_pubs[idx];
     }
 
@@ -880,21 +982,116 @@ static void test_frost_sign_subset(p521_ctx_t *ctx,
                                   msg, msg_len) == P521_ERR_VERIFY_FAILED);
     sig_shares[0].share[10] ^= 0x01;
 
-    /* Aggregate & verify with standard BIP340 Schnorr verify */
-    uint8_t sig[P521_SIG_SIZE];
+    /* Aggregate with public shares in an independent order, then without them. */
+    p521_frost_pub_share_t tmp = sub_pubs[0];
+    sub_pubs[0] = sub_pubs[k - 1];
+    sub_pubs[k - 1] = tmp;
+    uint8_t sig[P521_SIG_SIZE], sig_without_pubs[P521_SIG_SIZE];
+    CHECK(p521_frost_aggregate(ctx, sig_without_pubs, all_shares[0].group_pubkey,
+                               comms, k, sig_shares, k, NULL, msg, msg_len) == P521_OK);
     CHECK(p521_frost_aggregate(ctx, sig, all_shares[0].group_pubkey,
                                comms, k, sig_shares, k, sub_pubs,
                                msg, msg_len) == P521_OK);
+    CHECK(memcmp(sig, sig_without_pubs, P521_SIG_SIZE) == 0);
     CHECK(p521_schnorr_verify(ctx, sig, msg, msg_len, all_shares[0].group_pubkey + 1) == P521_OK);
 
     free(secnonces);
     free(comms);
     free(sig_shares);
     free(sub_pubs);
+    free(signers);
+}
+
+static void test_frost_profiles(p521_ctx_t *ctx) {
+    p521_frost_key_share_t keys[3];
+    CHECK(p521_frost_keygen_dealer(ctx, 2, 3, NULL, keys, NULL) == P521_OK);
+    p521_frost_signer_t signers[] = { {1, 0}, {2, 0} };
+    p521_frost_roster_t roster = {0, signers, 2};
+    p521_frost_secnonce_t sn[2];
+    p521_frost_commitment_t cm[2];
+    p521_frost_sig_share_t z[2];
+    p521_frost_pub_share_t ps[2];
+    for (size_t i = 0; i < 2; ++i) {
+        ps[i].id = keys[i].id;
+        memcpy(ps[i].public_share, keys[i].public_share, P521_PUBKEY_SIZE);
+    }
+
+    /* All combinations of absent, old, current and unknown announcements. */
+    const uint32_t profiles[] = {0, 1, 2, UINT32_MAX};
+    for (unsigned i = 0; i < 64; ++i) {
+        roster.coordinator_profile = profiles[i >> 4];
+        signers[0].profile = profiles[(i >> 2) & 3U];
+        signers[1].profile = profiles[i & 3U];
+        if (roster.coordinator_profile == 2 && signers[0].profile == 2 && signers[1].profile == 2) {
+            CHECK(p521_frost_check_roster(&roster) == P521_OK);
+            continue;
+        }
+        CHECK(p521_frost_check_roster(&roster) == P521_ERR_PROFILE_MISMATCH);
+        memset(&sn[0], 0xA5, sizeof(sn[0]));
+        memset(&cm[0], 0xA5, sizeof(cm[0]));
+        CHECK(p521_frost_nonce_gen(ctx, sn, cm, keys, &roster, NULL) == P521_ERR_PROFILE_MISMATCH);
+        CHECK(all_zero(sn, sizeof(sn[0])) && all_zero(cm, sizeof(cm[0])));
+    }
+    roster.coordinator_profile = signers[0].profile = signers[1].profile = P521_FROST_PROFILE_ID;
+    CHECK(p521_frost_nonce_gen(ctx, sn, cm, keys, NULL, NULL) == P521_ERR_INVALID_ARG);
+    roster.n_signers = 0;
+    CHECK(p521_frost_check_roster(&roster) == P521_ERR_INVALID_ARG);
+    roster.n_signers = P521_FROST_MAX_PARTICIPANTS + 1U;
+    CHECK(p521_frost_check_roster(&roster) == P521_ERR_INVALID_ARG);
+    roster.n_signers = 1;
+    CHECK(p521_frost_nonce_gen(ctx, sn, cm, keys, &roster, NULL) == P521_ERR_THRESHOLD);
+    roster.n_signers = 2;
+    CHECK(p521_frost_nonce_gen(ctx, sn, cm, &keys[2], &roster, NULL) == P521_ERR_ROSTER_MISMATCH);
+    signers[0].id = 0;
+    CHECK(p521_frost_check_roster(&roster) == P521_ERR_INVALID_ARG);
+    signers[0].id = 2;
+    CHECK(p521_frost_check_roster(&roster) == P521_ERR_DUPLICATE_ID);
+    signers[0].id = 3;
+    CHECK(p521_frost_check_roster(&roster) == P521_ERR_INVALID_ARG);
+    signers[0].id = 1;
+
+    /* The three rejected rounds each consume a fresh nonce. */
+    for (unsigned attempt = 0; attempt < 4; ++attempt) {
+        for (size_t i = 0; i < 2; ++i) {
+            CHECK(p521_frost_nonce_gen(ctx, &sn[i], &cm[i], &keys[i], &roster, NULL) == P521_OK);
+        }
+        if (attempt == 3) break; /* Keep the last pair for the successful round. */
+        if (attempt == 0) {
+            cm[1].profile = 1;
+            CHECK(p521_frost_sign_share(ctx, z, sn, keys, cm, 2, NULL, 0) == P521_ERR_PROFILE_MISMATCH);
+        } else if (attempt == 1) {
+            cm[1].id = 3;
+            CHECK(p521_frost_sign_share_and_verify(ctx, z, sn, keys, cm, 2, NULL, 0) == P521_ERR_ROSTER_MISMATCH);
+        } else {
+            keys[0].group_pubkey[0] ^= 1U;
+            CHECK(p521_frost_sign_share(ctx, z, sn, keys, cm, 2, NULL, 0) == P521_ERR_ROSTER_MISMATCH);
+            keys[0].group_pubkey[0] ^= 1U;
+        }
+        CHECK(all_zero(sn, sizeof(sn[0])) && all_zero(z, sizeof(z[0])));
+        p521_memzero(&sn[1], sizeof(sn[1]));
+    }
+    CHECK(cm[0].profile == 2 && cm[1].profile == 2);
+    CHECK(p521_frost_sign_share(ctx, z, sn, keys, cm, 2, NULL, 0) == P521_OK);
+    CHECK(p521_frost_sign_share_and_verify(ctx, &z[1], &sn[1], &keys[1], cm, 2, NULL, 0) == P521_OK);
+    CHECK(z[0].profile == 2 && z[1].profile == 2);
+    const uint8_t *group = keys[0].group_pubkey;
+    uint8_t sig[P521_SIG_SIZE];
+    CHECK(p521_frost_aggregate(ctx, sig, group, cm, 2, z, 2, ps, NULL, 0) == P521_OK);
+    CHECK(p521_schnorr_verify(ctx, sig, NULL, 0, group + 1) == P521_OK);
+    z[1].profile = 0;
+    CHECK(p521_frost_verify_share(ctx, &z[1], &ps[1], group, cm, 2, NULL, 0) == P521_ERR_PROFILE_MISMATCH);
+    CHECK(p521_frost_aggregate(ctx, sig, group, cm, 2, z, 2, NULL, NULL, 0) == P521_ERR_PROFILE_MISMATCH);
+    CHECK(all_zero(sig, sizeof(sig)));
+    z[1].profile = P521_FROST_PROFILE_ID;
+    cm[0].profile = UINT32_MAX;
+    CHECK(p521_frost_verify_share(ctx, z, ps, group, cm, 2, NULL, 0) == P521_ERR_PROFILE_MISMATCH);
+    CHECK(p521_frost_aggregate(ctx, sig, group, cm, 2, z, 2, ps, NULL, 0) == P521_ERR_PROFILE_MISMATCH);
+    p521_memzero(keys, sizeof(keys));
 }
 
 static void test_frost(p521_ctx_t *ctx) {
     printf("[5/%d] Testing FROST (Python KATs, Dealer 3-of-5, Pedersen DKG 2-of-3)...\n", TOTAL_SUITES);
+    test_frost_profiles(ctx);
 
     /* 5.0 Python KAT vectors covering BOTH (odd Y, even R) and (even Y, odd R) */
     {
@@ -931,14 +1128,29 @@ static void test_frost(p521_ctx_t *ctx) {
         }
         p521_frost_secnonce_t sn[2];
         p521_frost_commitment_t cm[2];
-        CHECK(p521_frost_nonce_gen_internal_det(ctx, &sn[0], &cm[0], &ks[0], fn1_seed) == P521_OK);
-        CHECK(p521_frost_nonce_gen_internal_det(ctx, &sn[1], &cm[1], &ks[1], fn3_seed) == P521_OK);
+        const p521_frost_signer_t signers[2] = {
+            {ks[0].id, P521_FROST_PROFILE_ID}, {ks[1].id, P521_FROST_PROFILE_ID}
+        };
+        const p521_frost_roster_t roster = { P521_FROST_PROFILE_ID, signers, 2 };
+        p521_test_fail_nth_point_alloc(1);
+        CHECK(p521_frost_nonce_gen(ctx, &sn[0], &cm[0], &ks[0], &roster, NULL) == P521_ERR_ALLOC);
+        CHECK(all_zero(&sn[0], sizeof(sn[0])));
+        CHECK(p521_frost_nonce_gen_internal_det(ctx, &sn[0], &cm[0], &ks[0], &roster, fn1_seed) == P521_OK);
+        CHECK(p521_frost_nonce_gen_internal_det(ctx, &sn[1], &cm[1], &ks[1], &roster, fn3_seed) == P521_OK);
 
+        uint8_t expected_roster[P521_HASH_SIZE];
+        hex_to_bytes(expected_roster, sizeof(expected_roster),
+            "f0245744d693096bf70bab459fcca0fc8598130904010a786fbd8d598d431308"
+            "e061146fff023b331a690e6919b96fb17b015ef6a04facbfa10bcad88ca4d037");
+        CHECK(memcmp(sn[0].roster_hash, expected_roster, sizeof(expected_roster)) == 0);
+        CHECK(memcmp(sn[1].roster_hash, expected_roster, sizeof(expected_roster)) == 0);
         const uint8_t fmsg[] = "FROST 2-of-3 odd-Y KAT vector";
         const size_t fmsg_len = sizeof(fmsg) - 1;
         p521_frost_sig_share_t zs[2];
-        CHECK(p521_frost_sign_share(ctx, &zs[0], &sn[0], &ks[0], cm, 2, fmsg, fmsg_len) == P521_OK);
+        CHECK(p521_frost_sign_share_and_verify(ctx, &zs[0], &sn[0], &ks[0], cm, 2, fmsg, fmsg_len) == P521_OK);
         CHECK(p521_frost_sign_share(ctx, &zs[1], &sn[1], &ks[1], cm, 2, fmsg, fmsg_len) == P521_OK);
+        CHECK(all_zero(&sn[0], sizeof(sn[0])));
+        CHECK(all_zero(&sn[1], sizeof(sn[1])));
 
         uint8_t exp_z1[P521_SCALAR_SIZE], exp_z3[P521_SCALAR_SIZE], exp_fsig[P521_SIG_SIZE];
         hex_to_bytes(exp_z1, sizeof(exp_z1),
@@ -955,6 +1167,8 @@ static void test_frost(p521_ctx_t *ctx) {
 
         CHECK(memcmp(zs[0].share, exp_z1, P521_SCALAR_SIZE) == 0);
         CHECK(memcmp(zs[1].share, exp_z3, P521_SCALAR_SIZE) == 0);
+        p521_test_fail_nth_point_alloc(1);
+        CHECK(p521_frost_verify_share(ctx, &zs[0], &ps[0], ks[0].group_pubkey, cm, 2, fmsg, fmsg_len) == P521_ERR_ALLOC);
         CHECK(p521_frost_verify_share(ctx, &zs[0], &ps[0], ks[0].group_pubkey, cm, 2, fmsg, fmsg_len) == P521_OK);
         CHECK(p521_frost_verify_share(ctx, &zs[1], &ps[1], ks[0].group_pubkey, cm, 2, fmsg, fmsg_len) == P521_OK);
 
@@ -995,8 +1209,12 @@ static void test_frost(p521_ctx_t *ctx) {
         memset(s_four, 4, sizeof(s_four));
         p521_frost_secnonce_t sn[2];
         p521_frost_commitment_t cm[2];
-        CHECK(p521_frost_nonce_gen_internal_det(ctx, &sn[0], &cm[0], &ks[0], s_three) == P521_OK);
-        CHECK(p521_frost_nonce_gen_internal_det(ctx, &sn[1], &cm[1], &ks[1], s_four) == P521_OK);
+        const p521_frost_signer_t signers[2] = {
+            {ks[0].id, P521_FROST_PROFILE_ID}, {ks[1].id, P521_FROST_PROFILE_ID}
+        };
+        const p521_frost_roster_t roster = { P521_FROST_PROFILE_ID, signers, 2 };
+        CHECK(p521_frost_nonce_gen_internal_det(ctx, &sn[0], &cm[0], &ks[0], &roster, s_three) == P521_OK);
+        CHECK(p521_frost_nonce_gen_internal_det(ctx, &sn[1], &cm[1], &ks[1], &roster, s_four) == P521_OK);
 
         const uint8_t fmsg[] = "FROST even-Y odd-R KAT";
         const size_t fmsg_len = sizeof(fmsg) - 1;
@@ -1056,8 +1274,9 @@ static void test_frost(p521_ctx_t *ctx) {
     p521_frost_key_share_t  dkg_shares[DKG_N];
     p521_frost_pub_share_t  dkg_pubs[DKG_N];
 
+    const uint32_t ids[DKG_N] = {1, UINT32_MAX, 0x80000001U};
     for (uint32_t i = 0; i < DKG_N; ++i) {
-        CHECK(p521_frost_dkg_round1(ctx, i + 1, DKG_T, DKG_N, &dkg_sec[i], &r1[i]) == P521_OK);
+        CHECK(p521_frost_dkg_round1(ctx, ids[i], DKG_T, DKG_N, &dkg_sec[i], &r1[i]) == P521_OK);
     }
     for (uint32_t i = 0; i < DKG_N; ++i) {
         CHECK(p521_frost_dkg_round2(ctx, &dkg_sec[i], r1, DKG_N, r2_sent[i]) == P521_OK);
@@ -1065,12 +1284,15 @@ static void test_frost(p521_ctx_t *ctx) {
     /* Route Round 2 packages from sender i to receiver j */
     for (uint32_t i = 0; i < DKG_N; ++i) {
         for (uint32_t j = 0; j < DKG_N; ++j) {
-            r2_recv[j][i] = r2_sent[i][j];
+            /* A receiver may see a different order than the Round 1 list. */
+            r2_recv[j][(i + j) % DKG_N] = r2_sent[i][j];
         }
     }
     for (uint32_t j = 0; j < DKG_N; ++j) {
         CHECK(p521_frost_dkg_finalize(ctx, &dkg_sec[j], r1, DKG_N, r2_recv[j], DKG_N,
                                       &dkg_shares[j], j == 0 ? dkg_pubs : NULL) == P521_OK);
+        CHECK(dkg_pubs[j].id == ids[j] && dkg_shares[j].id == ids[j]);
+        CHECK(memcmp(dkg_pubs[j].public_share, dkg_shares[j].public_share, P521_PUBKEY_SIZE) == 0);
     }
     /* All participants must agree on the same group pubkey */
     for (uint32_t j = 1; j < DKG_N; ++j) {
@@ -1078,11 +1300,11 @@ static void test_frost(p521_ctx_t *ctx) {
     }
 
     const size_t d1[2] = { 0, 1 };
-    const size_t d2[2] = { 1, 2 };
+    const size_t d2[2] = { 2, 1 }; /* ascending DKG identifiers */
     const size_t d3[2] = { 0, 2 };
-    test_frost_sign_subset(ctx, dkg_shares, dkg_pubs, d1, 2, "FROST DKG subset {1,2}");
-    test_frost_sign_subset(ctx, dkg_shares, dkg_pubs, d2, 2, "FROST DKG subset {2,3}");
-    test_frost_sign_subset(ctx, dkg_shares, dkg_pubs, d3, 2, "FROST DKG subset {1,3}");
+    test_frost_sign_subset(ctx, dkg_shares, dkg_pubs, d1, 2, "FROST DKG first and second");
+    test_frost_sign_subset(ctx, dkg_shares, dkg_pubs, d2, 2, "FROST DKG second and third");
+    test_frost_sign_subset(ctx, dkg_shares, dkg_pubs, d3, 2, "FROST DKG first and third");
 
     /* 5c. FROST security regression checks */
     /* MitM replacing participant 1's own R1 package with a valid-PoK attacker package must fail */
@@ -1132,31 +1354,44 @@ static void test_frost(p521_ctx_t *ctx) {
     uint8_t static_aux[P521_AUX_RAND_SIZE] = {0x42};
     p521_frost_secnonce_t sn_a, sn_b;
     p521_frost_commitment_t cm_a, cm_b;
-    CHECK(p521_frost_nonce_gen(ctx, &sn_a, &cm_a, &dkg_shares[0], static_aux) == P521_OK);
-    CHECK(p521_frost_nonce_gen(ctx, &sn_b, &cm_b, &dkg_shares[0], static_aux) == P521_OK);
+    const p521_frost_signer_t signers[2] = {
+        {ids[0], P521_FROST_PROFILE_ID}, {ids[1], P521_FROST_PROFILE_ID}
+    };
+    const p521_frost_roster_t roster = { P521_FROST_PROFILE_ID, signers, 2 };
+    CHECK(p521_frost_nonce_gen(ctx, &sn_a, &cm_a, &dkg_shares[0], &roster, static_aux) == P521_OK);
+    CHECK(p521_frost_nonce_gen(ctx, &sn_b, &cm_b, &dkg_shares[0], &roster, static_aux) == P521_OK);
     CHECK(memcmp(cm_a.hiding, cm_b.hiding, P521_PUBKEY_SIZE) != 0);
 
     /* RFC 9591 §5.2: tampering with signer's own (D_i, E_i) in commitments must fail & wipe secnonce */
+    p521_memzero(&sn_b, sizeof(sn_b));
     p521_frost_commitment_t sign_comms[2] = { cm_a, cm_b };
-    CHECK(p521_frost_nonce_gen(ctx, &sn_b, &sign_comms[1], &dkg_shares[1], NULL) == P521_OK);
+    CHECK(p521_frost_nonce_gen(ctx, &sn_b, &sign_comms[1], &dkg_shares[1], &roster, NULL) == P521_OK);
     /* Replace signer 1's hiding commitment with signer 2's valid point */
     memcpy(sign_comms[0].hiding, sign_comms[1].hiding, P521_PUBKEY_SIZE);
     p521_frost_sig_share_t bad_sig_sh;
     CHECK(p521_frost_sign_share(ctx, &bad_sig_sh, &sn_a, &dkg_shares[0],
                                 sign_comms, 2, (const uint8_t *)"tampered", 8) == P521_ERR_VERIFY_FAILED);
-    CHECK(sn_a.magic == 0);
+    CHECK(all_zero(&sn_a, sizeof(sn_a)));
     p521_memzero(&sn_b, sizeof(sn_b));
 
-    /* Corrupted public_share in key_share must be caught by frost_sign_share self-verify */
+    /* Only the checked signer verifies its output against the stored public share. */
     {
         p521_frost_key_share_t bad_ks = dkg_shares[0];
         memcpy(bad_ks.public_share, dkg_shares[1].public_share, P521_PUBKEY_SIZE);
         p521_frost_secnonce_t sn0, sn1;
         p521_frost_commitment_t sc[2];
-        CHECK(p521_frost_nonce_gen(ctx, &sn0, &sc[0], &bad_ks, NULL) == P521_OK);
-        CHECK(p521_frost_nonce_gen(ctx, &sn1, &sc[1], &dkg_shares[1], NULL) == P521_OK);
+        CHECK(p521_frost_nonce_gen(ctx, &sn0, &sc[0], &bad_ks, &roster, NULL) == P521_OK);
+        CHECK(p521_frost_nonce_gen(ctx, &sn1, &sc[1], &dkg_shares[1], &roster, NULL) == P521_OK);
+        memset(&bad_sig_sh, 0xA5, sizeof(bad_sig_sh));
+        CHECK(p521_frost_sign_share_and_verify(ctx, &bad_sig_sh, &sn0, &bad_ks,
+                                               sc, 2, (const uint8_t *)"selfcheck", 9) == P521_ERR_VERIFY_FAILED);
+        CHECK(all_zero(&sn0, sizeof(sn0)));
+        CHECK(all_zero(&bad_sig_sh, sizeof(bad_sig_sh)));
+        CHECK(p521_frost_nonce_gen(ctx, &sn0, &sc[0], &bad_ks, &roster, NULL) == P521_OK);
         CHECK(p521_frost_sign_share(ctx, &bad_sig_sh, &sn0, &bad_ks,
-                                    sc, 2, (const uint8_t *)"selfcheck", 9) == P521_ERR_VERIFY_FAILED);
+                                    sc, 2, (const uint8_t *)"selfcheck", 9) == P521_OK);
+        CHECK(p521_frost_verify_share(ctx, &bad_sig_sh, &dkg_pubs[0], dkg_shares[0].group_pubkey,
+                                     sc, 2, (const uint8_t *)"selfcheck", 9) == P521_OK);
         p521_memzero(&sn1, sizeof(sn1));
         p521_memzero(&bad_ks, sizeof(bad_ks));
     }
@@ -1199,6 +1434,12 @@ static void test_bip32(p521_ctx_t *ctx) {
         "065b5a5d08a54c82b02ba9ed9cb816ce4d5148925ad92ab0b4732f118b19");
 
     p521_bip32_xprv_t master, child;
+    CHECK(p521_bip32_master_from_seed(ctx, &master, seed, 15) == P521_ERR_INVALID_ARG);
+    CHECK(p521_bip32_master_from_seed(ctx, &master, seed, 16) == P521_OK);
+    CHECK(p521_bip32_derive_path(ctx, &child, &master, "m") == P521_OK);
+    CHECK(child.depth == 0 && child.child_index == 0);
+    CHECK(memcmp(master.seckey, child.seckey, P521_SCALAR_SIZE) == 0);
+    CHECK(memcmp(master.chain_code, child.chain_code, P521_BIP32_CHAINCODE_SIZE) == 0);
     CHECK(p521_bip32_master_from_seed(ctx, &master, seed, sizeof(seed)) == P521_OK);
     CHECK(memcmp(master.seckey, expected_master_sk, P521_SCALAR_SIZE) == 0);
     CHECK(memcmp(master.chain_code, expected_master_cc, P521_BIP32_CHAINCODE_SIZE) == 0);
@@ -1219,10 +1460,18 @@ static void test_bip32(p521_ctx_t *ctx) {
     CHECK(p521_bip32_xpub_from_xprv(ctx, &acct_xpub, &acct) == P521_OK);
     CHECK(p521_bip32_derive_xprv(ctx, &priv_child, &acct, 7) == P521_OK);
     CHECK(p521_bip32_xpub_from_xprv(ctx, &pub_child1, &priv_child) == P521_OK);
+    p521_test_fail_nth_point_alloc(1);
+    CHECK(p521_bip32_derive_xpub(ctx, &pub_child2, &acct_xpub, 7) == P521_ERR_ALLOC);
     CHECK(p521_bip32_derive_xpub(ctx, &pub_child2, &acct_xpub, 7) == P521_OK);
     CHECK(memcmp(pub_child1.pubkey, pub_child2.pubkey, P521_PUBKEY_SIZE) == 0);
     CHECK(memcmp(pub_child1.chain_code, pub_child2.chain_code, P521_BIP32_CHAINCODE_SIZE) == 0);
     CHECK(memcmp(pub_child1.parent_fingerprint, pub_child2.parent_fingerprint, 4) == 0);
+
+    /* Sign with derived child key and verify against xpub's x-only key */
+    const uint8_t msg[] = "HD derived P-521 Schnorr";
+    uint8_t sig[P521_SIG_SIZE];
+    CHECK(p521_schnorr_sign(ctx, sig, msg, sizeof(msg) - 1, priv_child.seckey, NULL) == P521_OK);
+    CHECK(p521_schnorr_verify(ctx, sig, msg, sizeof(msg) - 1, pub_child2.pubkey + 1) == P521_OK);
 
     /* Hardened xpub derivation and depth==255 overflow must fail */
     CHECK(p521_bip32_derive_xpub(ctx, &pub_child2, &acct_xpub, P521_BIP32_HARDENED_BIT) == P521_ERR_INVALID_ARG);
@@ -1233,6 +1482,13 @@ static void test_bip32(p521_ctx_t *ctx) {
     max_depth_xpub.depth = 255;
     CHECK(p521_bip32_derive_xpub(ctx, &pub_child2, &max_depth_xpub, 0) == P521_ERR_INVALID_PATH);
 
+    /* Largest normal index, then the first value that must use explicit hardening. */
+    CHECK(p521_bip32_derive_path(ctx, &child, &master, "m/2147483647") == P521_OK);
+    CHECK(child.child_index == 0x7FFFFFFFU);
+    CHECK(p521_bip32_derive_path(ctx, &child, &master, "m/2147483648") == P521_ERR_INVALID_PATH);
+    CHECK(p521_bip32_derive_path(ctx, &child, &master, "m/0h") == P521_OK);
+    CHECK(child.child_index == P521_BIP32_HARDENED_BIT);
+
     /* Malformed paths and non-master/invalid keys on "m" must fail */
     CHECK(p521_bip32_derive_path(ctx, &child, &master, "44'/0") == P521_ERR_INVALID_PATH);
     CHECK(p521_bip32_derive_path(ctx, &child, &master, "m/44'/") == P521_ERR_INVALID_PATH);
@@ -1241,12 +1497,6 @@ static void test_bip32(p521_ctx_t *ctx) {
     p521_bip32_xprv_t zero_master = master;
     memset(zero_master.seckey, 0, sizeof(zero_master.seckey));
     CHECK(p521_bip32_derive_path(ctx, &child, &zero_master, "m") == P521_ERR_INVALID_KEY);
-
-    /* Sign with derived child key and verify against xpub's x-only key */
-    const uint8_t msg[] = "HD derived P-521 Schnorr";
-    uint8_t sig[P521_SIG_SIZE];
-    CHECK(p521_schnorr_sign(ctx, sig, msg, sizeof(msg) - 1, priv_child.seckey, NULL) == P521_OK);
-    CHECK(p521_schnorr_verify(ctx, sig, msg, sizeof(msg) - 1, pub_child2.pubkey + 1) == P521_OK);
 }
 
 #if defined(P521_RUN_PTHREAD_TEST)

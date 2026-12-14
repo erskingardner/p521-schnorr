@@ -184,8 +184,13 @@ cleanup:
 p521_status_t p521_keypair_xonly_tweak_add(p521_ctx_t *ctx,
                                            p521_keypair_t *keypair,
                                            const uint8_t tweak[P521_SCALAR_SIZE]) {
-    if (!ctx || !keypair || !tweak) return P521_ERR_INVALID_ARG;
+    if (!keypair) return P521_ERR_INVALID_ARG;
+    if (!ctx || !tweak) {
+        p521_backend_memzero(keypair, sizeof(*keypair));
+        return P521_ERR_INVALID_ARG;
+    }
 
+    p521_status_t st = P521_ERR_ALLOC;
     p521_scalar_t d, t, r;
     memset(&d, 0, sizeof(d));
     memset(&t, 0, sizeof(t));
@@ -194,13 +199,10 @@ p521_status_t p521_keypair_xonly_tweak_add(p521_ctx_t *ctx,
     p521_point_t *T = p521_point_new(ctx);
     p521_point_t *Q = p521_point_new(ctx);
     if (!P || !T || !Q) {
-        p521_point_free(P);
-        p521_point_free(T);
-        p521_point_free(Q);
-        return P521_ERR_ALLOC;
+        goto cleanup;
     }
 
-    p521_status_t st = p521_scalar_from_bytes(ctx, &d, keypair->seckey);
+    st = p521_scalar_from_bytes(ctx, &d, keypair->seckey);
     if (st != P521_OK || p521_scalar_is_zero(&d)) {
         st = P521_ERR_INVALID_KEY;
         goto cleanup;

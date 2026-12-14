@@ -53,7 +53,7 @@ p521_status_t  p521_scalar_from_u64(p521_scalar_t *out, uint64_t v);
 p521_status_t  p521_scalar_to_bytes(p521_ctx_t *ctx, uint8_t out[P521_SCALAR_SIZE],
                                     const p521_scalar_t *s);
 
-/** Sample uniform random scalar in [1, n-1]. */
+/** Sample a nonzero scalar by wide reduction with negligible statistical bias. */
 p521_status_t  p521_scalar_random(p521_ctx_t *ctx, p521_scalar_t *out);
 
 int            p521_scalar_is_zero(const p521_scalar_t *s);
@@ -151,6 +151,9 @@ p521_status_t      p521_tagged_final_scalar(p521_ctx_t *ctx, p521_tagged_ctx_t *
                                             p521_scalar_t *out);
 
 #if defined(P521_INTERNAL_TESTING)
+/* Fail one point allocation in the calling thread. Zero cancels the request. */
+void p521_test_fail_nth_point_alloc(size_t n);
+
 /* --- Internal Deterministic Helpers for KAT Vector Verification (Test Builds Only) --- */
 p521_status_t      p521_musig_nonce_gen_internal_det(
                        p521_ctx_t *ctx,
@@ -168,6 +171,7 @@ p521_status_t      p521_frost_nonce_gen_internal_det(
                        p521_frost_secnonce_t *secnonce_out,
                        p521_frost_commitment_t *commitment_out,
                        const p521_frost_key_share_t *key_share,
+                       const p521_frost_roster_t *roster,
                        const uint8_t rand64[P521_AUX_RAND_SIZE]);
 #endif
 

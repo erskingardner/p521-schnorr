@@ -1,0 +1,53 @@
+# Verification scope
+
+Run from the repository root. The C library has no runtime dependency on Python, Lean, or TLC.
+
+## Runtime checks
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DP521_ENABLE_SANITIZERS=ON
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+python3 scripts/ref_p521_schnorr.py --verify-c-tests
+python3 verification/check_field.py
+python3 verification/check_points.py
+```
+
+With Python 3.10 or later available at configuration, CTest runs both tests.
+
+- `p521_schnorr_unit` runs the protocol tests with deterministic nonce fixtures and a thread-local point allocation failure hook enabled only in the test objects. It exercises mixed signer modes, failed self-checks, one-shot state, DKG message ordering, and aggregate verification. All group signing attempts use fresh nonce objects. The allocation tests target specific calls and need updating if point allocation order changes.
+- `p521_archive_crosscheck` links the production static library. Python generates deterministic synthetic inputs and compares actual C outputs against integer arithmetic and affine curve calculations. It includes the 144-byte reduction boundary, long-input reduction, modular arithmetic, compressed keys, and all four single-party signing calls. C and Python may share an underlying SHAKE implementation.
+- The Python reference checks the curve equation and computes the generator multiplied by the declared order without first reducing the multiplier. It checks the presence of complete hex fixture values in the C tests. CTest is responsible for exercising the assertions that use them.
+
+## Installed library and profile compatibility
+
+Run `python3 -B verification/check_release.py` on macOS or Linux with Python 3.10+, CMake, a C11 compiler, `nm` and `pkg-config` for libcrypto. The check builds a release without test hooks and installs the public header and archive under a temporary prefix. It checks the exported ABI 2 names, requires a link failure for a legacy caller and compiles [a clean consumer](../tests/frost_peer.c) against only the installed files. The consumer pins the affected structure sizes.
+
+The consumer and a Python peer use the synthetic two-of-two polynomial $f(x)=1+x$. Each generates its own fresh nonce. They exchange framed profile 2 commitments and shares, independently aggregate, and verify identical signature bytes in both C signing modes. Incompatible declarations must stop the C peer before it emits a commitment. This is a local interoperability test. The Python reference is maintained in this repository and the test pipes do not provide a production transport.
+
+For an incompatible C layout or call signature, bump `P521_SCHNORR_ABI_VERSION`, update the package version in CMake and the header, and review the pinned layouts and symbol tests. Version any incompatible FROST wire or transcript change independently. Require new byte vectors, explicit profile agreement and regression tests rejecting old inputs.
+
+## Arithmetic
+
+`check_field.py` expands the multiplication and squaring expressions in [the backend](../src/backend_openssl.c). It checks the coefficients of each column against convolution in radix 2⁵⁸, using 2⁵²² ≡ 2 modulo the field prime. It bounds column sums and carries assuming limbs 0 and 2–7 fit in 58 bits, limb 8 fits in 57 bits, and limb 1 is at most 2⁵⁸ + 31. It also checks the exponent in the inversion chain. The split and carry code, the 128-bit helpers, and bounds on inputs from the rest of the implementation remain assumptions.
+
+`check_points.py` interprets the C projective formulas symbolically. It checks cross-multiplied affine addition and doubling identities with independent projective scales, reducing polynomial terms by both curve equations. It checks coordinate identities for equal points, inverses, and infinity. A nonzero polynomial can vanish at particular points. Completeness, nonvanishing of every output triple, the field helpers, and the Python interpreters remain outside this check.
+
+[Scalar.lean](Scalar.lean) proves that the four mathematical folds in [scalar_reduce_18](../src/scalar.c) and a single conditional subtraction compute the canonical remainder for every integer in [0, 2¹¹⁵²). It bounds all intermediate folds. The archive test checks the C order, delta and inversion exponent constants against Python and the relevant Lean constants. The proof assumes exact limb splitting and arithmetic. It does not derive the C implementation from the theorem.
+
+## FROST coordination
+
+[Frost.tla](Frost.tla) models a single 2-of-3 attempt, every choice of optional self-checks, and participant scheduling under weak fairness. The coordinator and each selected signer independently announce missing, legacy, current or unknown profiles. The model assumes honest participants, a common authenticated view of the roster, successful local calculations and communication. The C tests also exercise all 64 combinations of these profile classes.
+
+[Frost.cfg](Frost.cfg) requires profile 2 before commitments. TLC checks at most one attempt per signer, compatibility, no commitments for any incompatible roster, and eventual completion or decline as appropriate. [Mixed.cfg](Mixed.cfg) removes agreement. The runner requires the specific counterexample where local self-checks succeed but different profiles prevent aggregation. Transcript incompatibility is an input assumption. The model omits DKG, retries, crashes, hostile participants and cryptographic primitives.
+
+## Formal replay
+
+Use Lean 4.36.0, Java and the TLA+ 1.7.4 tools jar. [CI](../.github/workflows/ci.yml) pins both tool downloads by SHA-256. No Mathlib checkout is required.
+
+```sh
+export TLA2TOOLS_JAR=/absolute/path/to/tla2tools.jar
+./verification/check_formal.sh
+```
+
+The runner checks the Lean theorem's reported axioms and the exact TLC negative-control result. The checks do not establish C memory safety, compiler-level constant-time behavior, protocol security or production suitability.
