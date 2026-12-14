@@ -353,9 +353,130 @@ static void test_keys_and_points(p521_ctx_t *ctx) {
         p521_point_free(R_pt2);
     }
 
-    /* Direct Pippenger MSM tests for window sizes w = 6 (100 terms) and w = 7 (520 terms) */
-    test_msm_window(ctx, 100);
+    /* Direct MSM tests across Strauss (2, 8, 36) and Pippenger w=5/6/7 (37, 150, 520) */
+    test_msm_window(ctx, 2);
+    test_msm_window(ctx, 8);
+    test_msm_window(ctx, 36);
+    test_msm_window(ctx, 37);
+    test_msm_window(ctx, 150);
     test_msm_window(ctx, 520);
+
+    /* Signed 5-bit comb, Jacobian mul_add special cases, x-only even check, and scalar_inv */
+    {
+        p521_point_t *G_pt = p521_point_new(ctx);
+        p521_point_t *neg_G = p521_point_new(ctx);
+        p521_point_t *inf_pt = p521_point_new(ctx);
+        p521_point_t *R1 = p521_point_new(ctx);
+        p521_point_t *R2 = p521_point_new(ctx);
+        CHECK(G_pt && neg_G && inf_pt && R1 && R2);
+        CHECK(p521_point_set_generator(ctx, G_pt) == P521_OK);
+        CHECK(p521_point_neg(ctx, neg_G, G_pt) == P521_OK);
+        CHECK(p521_point_set_infinity(ctx, inf_pt) == P521_OK);
+
+        /* Booth boundary scalars: 0, 1, 15, 16, 17, 31, 32, 2^520 - 1, 2^520, n - 2, n - 1 */
+        uint8_t nm2_bytes[P521_SCALAR_SIZE];
+        hex_to_bytes(nm2_bytes, sizeof(nm2_bytes),
+            "01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa"
+            "51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386407");
+        p521_scalar_t nm1_sc, nm2_sc, p520_sc, p520m1_sc, sc_zero, sc_one;
+        CHECK(p521_scalar_from_bytes(ctx, &nm2_sc, nm2_bytes) == P521_OK);
+        CHECK(p521_scalar_from_u64(&sc_zero, 0) == P521_OK);
+        CHECK(p521_scalar_from_u64(&sc_one, 1) == P521_OK);
+        CHECK(p521_scalar_add(ctx, &nm1_sc, &nm2_sc, &sc_one) == P521_OK);
+        memset(&p520_sc, 0, sizeof(p520_sc));
+        p520_sc.d[8] = 0x100ULL;
+        memset(&p520m1_sc, 0, sizeof(p520m1_sc));
+        for (size_t i = 0; i < 8; ++i) p520m1_sc.d[i] = UINT64_MAX;
+        p520m1_sc.d[8] = 0x0FFULL;
+
+        p521_scalar_t edge_scalars[11];
+        CHECK(p521_scalar_from_u64(&edge_scalars[0], 0) == P521_OK);
+        CHECK(p521_scalar_from_u64(&edge_scalars[1], 1) == P521_OK);
+        CHECK(p521_scalar_from_u64(&edge_scalars[2], 15) == P521_OK);
+        CHECK(p521_scalar_from_u64(&edge_scalars[3], 16) == P521_OK);
+        CHECK(p521_scalar_from_u64(&edge_scalars[4], 17) == P521_OK);
+        CHECK(p521_scalar_from_u64(&edge_scalars[5], 31) == P521_OK);
+        CHECK(p521_scalar_from_u64(&edge_scalars[6], 32) == P521_OK);
+        edge_scalars[7] = p520m1_sc;
+        edge_scalars[8] = p520_sc;
+        edge_scalars[9] = nm2_sc;
+        edge_scalars[10] = nm1_sc;
+
+        for (size_t i = 0; i < 11; ++i) {
+            CHECK(p521_point_mul_gen(ctx, R1, &edge_scalars[i]) == P521_OK);
+            CHECK(p521_point_mul(ctx, R2, &edge_scalars[i], G_pt) == P521_OK);
+            CHECK(p521_point_equal(ctx, R1, R2) == 1);
+            CHECK(p521_point_mul_add(ctx, R2, &edge_scalars[i], NULL, NULL) == P521_OK);
+            CHECK(p521_point_equal(ctx, R1, R2) == 1);
+            CHECK(p521_point_mul_add(ctx, R2, NULL, &edge_scalars[i], G_pt) == P521_OK);
+            CHECK(p521_point_equal(ctx, R1, R2) == 1);
+
+            /* Scalar inversion check for every nonzero edge scalar */
+            if (!p521_scalar_is_zero(&edge_scalars[i])) {
+                p521_scalar_t inv_s, prod_chk;
+                CHECK(p521_scalar_inv(ctx, &inv_s, &edge_scalars[i]) == P521_OK);
+                CHECK(p521_scalar_mul(ctx, &prod_chk, &edge_scalars[i], &inv_s) == P521_OK);
+                CHECK(p521_scalar_is_one(&prod_chk) == 1);
+            }
+        }
+
+        /* Jacobian special-case branches in mul_add: doubling (H==0,R==0), inverse (H==0,R!=0), unit, inf */
+        p521_scalar_t s_rand, neg_s, two_s;
+        CHECK(p521_scalar_random(ctx, &s_rand) == P521_OK);
+        CHECK(p521_scalar_neg(ctx, &neg_s, &s_rand) == P521_OK);
+        CHECK(p521_scalar_add(ctx, &two_s, &s_rand, &s_rand) == P521_OK);
+
+        CHECK(p521_point_mul_add(ctx, R1, &s_rand, &s_rand, G_pt) == P521_OK);
+        CHECK(p521_point_mul_gen(ctx, R2, &two_s) == P521_OK);
+        CHECK(p521_point_equal(ctx, R1, R2) == 1);
+
+        CHECK(p521_point_mul_add(ctx, R1, &s_rand, &neg_s, G_pt) == P521_OK);
+        CHECK(p521_point_is_infinity(ctx, R1) == 1);
+
+        CHECK(p521_point_mul_add(ctx, R1, &s_rand, &s_rand, neg_G) == P521_OK);
+        CHECK(p521_point_is_infinity(ctx, R1) == 1);
+
+        CHECK(p521_point_mul_add(ctx, R1, &sc_one, &sc_one, G_pt) == P521_OK);
+        CHECK(p521_point_add(ctx, R2, G_pt, G_pt) == P521_OK);
+        CHECK(p521_point_equal(ctx, R1, R2) == 1);
+
+        CHECK(p521_point_mul_add(ctx, R1, &sc_one, &sc_one, neg_G) == P521_OK);
+        CHECK(p521_point_is_infinity(ctx, R1) == 1);
+
+        CHECK(p521_point_mul_add(ctx, R1, &s_rand, &s_rand, inf_pt) == P521_OK);
+        CHECK(p521_point_mul_gen(ctx, R2, &s_rand) == P521_OK);
+        CHECK(p521_point_equal(ctx, R1, R2) == 1);
+
+        CHECK(p521_point_mul_add(ctx, R1, &sc_zero, &sc_zero, G_pt) == P521_OK);
+        CHECK(p521_point_is_infinity(ctx, R1) == 1);
+
+        /* Direct verify_xonly_even checks: even-Y, odd-Y (reject), wrong-X (reject), inf, non-canonical */
+        uint8_t gx[P521_XONLY_PUBKEY_SIZE], rx[P521_XONLY_PUBKEY_SIZE];
+        int g_odd = 0;
+        CHECK(p521_point_to_xonly(ctx, gx, &g_odd, G_pt) == P521_OK);
+        CHECK(p521_point_verify_xonly_even(ctx, G_pt, gx) == (g_odd == 0));
+        CHECK(p521_point_verify_xonly_even(ctx, neg_G, gx) == (g_odd == 1));
+        CHECK(p521_point_verify_xonly_even(ctx, inf_pt, gx) == 0);
+
+        /* Projective point (Z != 1) with even y vs odd y and wrong x */
+        int r_odd = 0;
+        CHECK(p521_point_to_xonly(ctx, rx, &r_odd, R2) == P521_OK);
+        if (r_odd) CHECK(p521_point_neg(ctx, R2, R2) == P521_OK);
+        CHECK(p521_point_verify_xonly_even(ctx, R2, rx) == 1);
+        CHECK(p521_point_neg(ctx, R1, R2) == P521_OK);
+        CHECK(p521_point_verify_xonly_even(ctx, R1, rx) == 0);
+        rx[P521_XONLY_PUBKEY_SIZE - 1] ^= 0x01U;
+        CHECK(p521_point_verify_xonly_even(ctx, R2, rx) == 0);
+        uint8_t bad_fe[P521_XONLY_PUBKEY_SIZE];
+        memset(bad_fe, 0xFF, sizeof(bad_fe));
+        CHECK(p521_point_verify_xonly_even(ctx, R2, bad_fe) == 0);
+
+        p521_point_free(G_pt);
+        p521_point_free(neg_G);
+        p521_point_free(inf_pt);
+        p521_point_free(R1);
+        p521_point_free(R2);
+    }
 
     /* Unreduced p + y Mersenne limb parity regression checks (small y = 3 and y = p - 5) */
     {
@@ -866,10 +987,10 @@ static void test_musig2(p521_ctx_t *ctx) {
         psig_ptrs[i] = psigs[i];
     }
 
-    p521_test_fail_nth_point_alloc(7); /* session key validation */
+    p521_test_fail_nth_point_alloc(5); /* session key validation */
     CHECK(p521_musig_partial_sig_verify(ctx, psigs[0], pubnonces[0], pks[0], &keyagg, &session) == P521_ERR_ALLOC);
     uint8_t bad_final_sig[P521_SIG_SIZE];
-    p521_test_fail_nth_point_alloc(3);
+    p521_test_fail_nth_point_alloc(2);
     CHECK(p521_musig_partial_sig_agg(ctx, bad_final_sig, &session, psig_ptrs, N_SIGNERS) == P521_ERR_ALLOC);
 
     /* Corrupted partial sig must fail verification AND must fail partial_sig_agg */

@@ -25,16 +25,36 @@ typedef struct {
 typedef struct {
     fe521_t X;
     fe521_t Y;
+} pt521_aff_t;
+
+typedef struct {
+    fe521_t X;
+    fe521_t Y;
     fe521_t Z;
 } pt521_proj_t;
+
+typedef struct {
+    fe521_t X;
+    fe521_t Y;
+    fe521_t Z;
+} pt521_jac_t;
 
 /* Immutable once constructed: safe to share concurrently across threads. */
 struct p521_ctx {
     /*
-     * 4-comb radix-2^16 generator table:
-     *   g_comb[j][d] = (d * 2^(16*j)) * G  for j in 0..32, d in 0..15.
+     * Signed 5-bit affine comb for constant-time k * G:
+     *   g_comb[j][d - 1] = (d * 2^(20*j)) * G  for j in 0..25, d in 1..16.
+     *   g_comb_top[0]    = 2^520 * G
+     *   g_comb_top[1]    = 2^521 * G
      */
-    pt521_proj_t g_comb[33][16];
+    pt521_aff_t g_comb[26][16];
+    pt521_aff_t g_comb_top[2];
+
+    /*
+     * Affine odd-multiples table for public variable-time w=8 wNAF verification:
+     *   g_wnaf[k] = (2*k + 1) * G  for k in 0..63.
+     */
+    pt521_aff_t g_wnaf[64];
 };
 
 struct p521_point {
@@ -102,6 +122,11 @@ static inline uint64_t ct_eq_mask_u64(uint64_t a, uint64_t b) {
     return ct_barrier_u64(~(0ULL - nz));
 }
 
+static inline uint64_t ct_nonzero_mask_u64(uint64_t v) {
+    uint64_t nz = (v | (0ULL - v)) >> 63;
+    return ct_barrier_u64(0ULL - nz);
+}
+
 #if defined(__SIZEOF_INT128__) && !defined(P521_FORCE_PORTABLE_SCALAR)
 __extension__ typedef unsigned __int128 fe_u128_t;
 
@@ -110,9 +135,6 @@ static inline fe_u128_t fe_u128_mul(uint64_t a, uint64_t b) {
 }
 static inline fe_u128_t fe_u128_add(fe_u128_t a, fe_u128_t b) {
     return a + b;
-}
-static inline fe_u128_t fe_u128_add64(fe_u128_t a, uint64_t b) {
-    return a + (fe_u128_t)b;
 }
 static inline uint64_t fe_u128_lo58(fe_u128_t a) {
     return (uint64_t)a & FE521_MASK58;
@@ -123,8 +145,11 @@ static inline uint64_t fe_u128_lo57(fe_u128_t a) {
 static inline uint64_t fe_u128_shr58(fe_u128_t a) {
     return (uint64_t)(a >> 58);
 }
-static inline uint64_t fe_u128_shr57(fe_u128_t a) {
-    return (uint64_t)(a >> 57);
+static inline fe_u128_t fe_u128_shr58_u128(fe_u128_t a) {
+    return a >> 58;
+}
+static inline fe_u128_t fe_u128_shr57_u128(fe_u128_t a) {
+    return a >> 57;
 }
 #else
 typedef struct {
@@ -152,13 +177,6 @@ static inline fe_u128_t fe_u128_add(fe_u128_t a, fe_u128_t b) {
     r.hi = a.hi + b.hi + c;
     return r;
 }
-static inline fe_u128_t fe_u128_add64(fe_u128_t a, uint64_t b) {
-    fe_u128_t r;
-    r.lo = a.lo + b;
-    uint64_t c = ((a.lo & b) | ((a.lo | b) & ~r.lo)) >> 63;
-    r.hi = a.hi + c;
-    return r;
-}
 static inline uint64_t fe_u128_lo58(fe_u128_t a) {
     return a.lo & FE521_MASK58;
 }
@@ -168,8 +186,17 @@ static inline uint64_t fe_u128_lo57(fe_u128_t a) {
 static inline uint64_t fe_u128_shr58(fe_u128_t a) {
     return (a.lo >> 58) | (a.hi << 6);
 }
-static inline uint64_t fe_u128_shr57(fe_u128_t a) {
-    return (a.lo >> 57) | (a.hi << 7);
+static inline fe_u128_t fe_u128_shr58_u128(fe_u128_t a) {
+    fe_u128_t r;
+    r.lo = (a.lo >> 58) | (a.hi << 6);
+    r.hi = a.hi >> 58;
+    return r;
+}
+static inline fe_u128_t fe_u128_shr57_u128(fe_u128_t a) {
+    fe_u128_t r;
+    r.lo = (a.lo >> 57) | (a.hi << 7);
+    r.hi = a.hi >> 57;
+    return r;
 }
 #endif
 
@@ -200,10 +227,78 @@ static void fe521_freeze(fe521_t *a) {
     }
 }
 
-static inline void fe521_add(fe521_t *r, const fe521_t *a, const fe521_t *b) {
+static inline void fe521_add_nr(fe521_t *r, const fe521_t *a, const fe521_t *b) {
     for (size_t i = 0; i < 9; ++i) {
         r->d[i] = a->d[i] + b->d[i];
     }
+}
+
+static inline void fe521_sub_nr2(fe521_t *r, const fe521_t *a, const fe521_t *b) {
+    for (size_t i = 0; i < 8; ++i) {
+        r->d[i] = (2ULL * FE521_MASK58) + a->d[i] - b->d[i];
+    }
+    r->d[8] = (2ULL * FE521_MASK57) + a->d[8] - b->d[8];
+}
+
+static inline void fe521_sub_nr4(fe521_t *r, const fe521_t *a, const fe521_t *b) {
+    for (size_t i = 0; i < 8; ++i) {
+        r->d[i] = (4ULL * FE521_MASK58) + a->d[i] - b->d[i];
+    }
+    r->d[8] = (4ULL * FE521_MASK57) + a->d[8] - b->d[8];
+}
+
+static inline void fe521_sub2(fe521_t *r, const fe521_t *a, const fe521_t *b) {
+    fe521_sub_nr2(r, a, b);
+    fe521_weak_reduce(r);
+}
+
+static inline void fe521_sub4(fe521_t *r, const fe521_t *a, const fe521_t *b) {
+    fe521_sub_nr4(r, a, b);
+    fe521_weak_reduce(r);
+}
+
+static inline void fe521_sub8(fe521_t *r, const fe521_t *a, const fe521_t *b) {
+    for (size_t i = 0; i < 8; ++i) {
+        r->d[i] = (8ULL * FE521_MASK58) + a->d[i] - b->d[i];
+    }
+    r->d[8] = (8ULL * FE521_MASK57) + a->d[8] - b->d[8];
+    fe521_weak_reduce(r);
+}
+
+static inline void fe521_sub16(fe521_t *r, const fe521_t *a, const fe521_t *b) {
+    for (size_t i = 0; i < 8; ++i) {
+        r->d[i] = (16ULL * FE521_MASK58) + a->d[i] - b->d[i];
+    }
+    r->d[8] = (16ULL * FE521_MASK57) + a->d[8] - b->d[8];
+    fe521_weak_reduce(r);
+}
+
+static inline void fe521_mul2_nr(fe521_t *r, const fe521_t *a) {
+    for (size_t i = 0; i < 9; ++i) {
+        r->d[i] = a->d[i] << 1;
+    }
+}
+
+static inline void fe521_mul3_nr(fe521_t *r, const fe521_t *a) {
+    for (size_t i = 0; i < 9; ++i) {
+        r->d[i] = a->d[i] * 3ULL;
+    }
+}
+
+static inline void fe521_mul4_nr(fe521_t *r, const fe521_t *a) {
+    for (size_t i = 0; i < 9; ++i) {
+        r->d[i] = a->d[i] << 2;
+    }
+}
+
+static inline void fe521_mul8_nr(fe521_t *r, const fe521_t *a) {
+    for (size_t i = 0; i < 9; ++i) {
+        r->d[i] = a->d[i] << 3;
+    }
+}
+
+static inline void fe521_add(fe521_t *r, const fe521_t *a, const fe521_t *b) {
+    fe521_add_nr(r, a, b);
     fe521_weak_reduce(r);
 }
 
@@ -216,14 +311,12 @@ static inline void fe521_neg(fe521_t *r, const fe521_t *a) {
 }
 
 static inline void fe521_sub(fe521_t *r, const fe521_t *a, const fe521_t *b) {
-    for (size_t i = 0; i < 8; ++i) {
-        r->d[i] = (4ULL * FE521_MASK58) + a->d[i] - b->d[i];
-    }
-    r->d[8] = (4ULL * FE521_MASK57) + a->d[8] - b->d[8];
+    fe521_sub_nr4(r, a, b);
     fe521_weak_reduce(r);
 }
 
-static void fe521_mul(fe521_t *r, const fe521_t *a, const fe521_t *b) {
+/* Accepts weakly-reduced or unreduced operands with limb magnitudes <= 8*p. */
+static inline void fe521_mul(fe521_t *r, const fe521_t *a, const fe521_t *b) {
     const uint64_t *ad = a->d;
     const uint64_t *bd = b->d;
     uint64_t b1_2 = bd[1] << 1, b2_2 = bd[2] << 1, b3_2 = bd[3] << 1, b4_2 = bd[4] << 1;
@@ -275,21 +368,23 @@ static void fe521_mul(fe521_t *r, const fe521_t *a, const fe521_t *b) {
                                            fe_u128_add(fe_u128_mul(ad[6], bd[2]),
                                                        fe_u128_add(fe_u128_mul(ad[7], bd[1]), fe_u128_mul(ad[8], bd[0])))));
 
-    uint64_t c;
-    c = fe_u128_shr58(t0); r->d[0] = fe_u128_lo58(t0);
-    t1 = fe_u128_add64(t1, c); c = fe_u128_shr58(t1); r->d[1] = fe_u128_lo58(t1);
-    t2 = fe_u128_add64(t2, c); c = fe_u128_shr58(t2); r->d[2] = fe_u128_lo58(t2);
-    t3 = fe_u128_add64(t3, c); c = fe_u128_shr58(t3); r->d[3] = fe_u128_lo58(t3);
-    t4 = fe_u128_add64(t4, c); c = fe_u128_shr58(t4); r->d[4] = fe_u128_lo58(t4);
-    t5 = fe_u128_add64(t5, c); c = fe_u128_shr58(t5); r->d[5] = fe_u128_lo58(t5);
-    t6 = fe_u128_add64(t6, c); c = fe_u128_shr58(t6); r->d[6] = fe_u128_lo58(t6);
-    t7 = fe_u128_add64(t7, c); c = fe_u128_shr58(t7); r->d[7] = fe_u128_lo58(t7);
-    t8 = fe_u128_add64(t8, c); c = fe_u128_shr57(t8); r->d[8] = fe_u128_lo57(t8);
-    r->d[0] += c; c = r->d[0] >> 58; r->d[0] &= FE521_MASK58;
-    r->d[1] += c;
+    fe_u128_t c;
+    c = fe_u128_shr58_u128(t0); r->d[0] = fe_u128_lo58(t0);
+    t1 = fe_u128_add(t1, c); c = fe_u128_shr58_u128(t1); r->d[1] = fe_u128_lo58(t1);
+    t2 = fe_u128_add(t2, c); c = fe_u128_shr58_u128(t2); r->d[2] = fe_u128_lo58(t2);
+    t3 = fe_u128_add(t3, c); c = fe_u128_shr58_u128(t3); r->d[3] = fe_u128_lo58(t3);
+    t4 = fe_u128_add(t4, c); c = fe_u128_shr58_u128(t4); r->d[4] = fe_u128_lo58(t4);
+    t5 = fe_u128_add(t5, c); c = fe_u128_shr58_u128(t5); r->d[5] = fe_u128_lo58(t5);
+    t6 = fe_u128_add(t6, c); c = fe_u128_shr58_u128(t6); r->d[6] = fe_u128_lo58(t6);
+    t7 = fe_u128_add(t7, c); c = fe_u128_shr58_u128(t7); r->d[7] = fe_u128_lo58(t7);
+    t8 = fe_u128_add(t8, c); c = fe_u128_shr57_u128(t8); r->d[8] = fe_u128_lo57(t8);
+    uint64_t r0 = r->d[0] + fe_u128_lo58(c);
+    r->d[0] = r0 & FE521_MASK58;
+    r->d[1] += fe_u128_shr58(c) + (r0 >> 58);
 }
 
-static void fe521_sqr(fe521_t *r, const fe521_t *a) {
+/* Accepts weakly-reduced or unreduced operand with limb magnitudes <= 8*p. */
+static inline void fe521_sqr(fe521_t *r, const fe521_t *a) {
     const uint64_t *ad = a->d;
     uint64_t a0_2 = ad[0] << 1, a1_2 = ad[1] << 1, a2_2 = ad[2] << 1, a3_2 = ad[3] << 1;
     uint64_t a5_2 = ad[5] << 1, a6_2 = ad[6] << 1, a7_2 = ad[7] << 1, a8_2 = ad[8] << 1;
@@ -323,18 +418,19 @@ static void fe521_sqr(fe521_t *r, const fe521_t *a) {
                                fe_u128_add(fe_u128_mul(a2_2, ad[6]),
                                            fe_u128_add(fe_u128_mul(a3_2, ad[5]), fe_u128_mul(ad[4], ad[4]))));
 
-    uint64_t c;
-    c = fe_u128_shr58(t0); r->d[0] = fe_u128_lo58(t0);
-    t1 = fe_u128_add64(t1, c); c = fe_u128_shr58(t1); r->d[1] = fe_u128_lo58(t1);
-    t2 = fe_u128_add64(t2, c); c = fe_u128_shr58(t2); r->d[2] = fe_u128_lo58(t2);
-    t3 = fe_u128_add64(t3, c); c = fe_u128_shr58(t3); r->d[3] = fe_u128_lo58(t3);
-    t4 = fe_u128_add64(t4, c); c = fe_u128_shr58(t4); r->d[4] = fe_u128_lo58(t4);
-    t5 = fe_u128_add64(t5, c); c = fe_u128_shr58(t5); r->d[5] = fe_u128_lo58(t5);
-    t6 = fe_u128_add64(t6, c); c = fe_u128_shr58(t6); r->d[6] = fe_u128_lo58(t6);
-    t7 = fe_u128_add64(t7, c); c = fe_u128_shr58(t7); r->d[7] = fe_u128_lo58(t7);
-    t8 = fe_u128_add64(t8, c); c = fe_u128_shr57(t8); r->d[8] = fe_u128_lo57(t8);
-    r->d[0] += c; c = r->d[0] >> 58; r->d[0] &= FE521_MASK58;
-    r->d[1] += c;
+    fe_u128_t c;
+    c = fe_u128_shr58_u128(t0); r->d[0] = fe_u128_lo58(t0);
+    t1 = fe_u128_add(t1, c); c = fe_u128_shr58_u128(t1); r->d[1] = fe_u128_lo58(t1);
+    t2 = fe_u128_add(t2, c); c = fe_u128_shr58_u128(t2); r->d[2] = fe_u128_lo58(t2);
+    t3 = fe_u128_add(t3, c); c = fe_u128_shr58_u128(t3); r->d[3] = fe_u128_lo58(t3);
+    t4 = fe_u128_add(t4, c); c = fe_u128_shr58_u128(t4); r->d[4] = fe_u128_lo58(t4);
+    t5 = fe_u128_add(t5, c); c = fe_u128_shr58_u128(t5); r->d[5] = fe_u128_lo58(t5);
+    t6 = fe_u128_add(t6, c); c = fe_u128_shr58_u128(t6); r->d[6] = fe_u128_lo58(t6);
+    t7 = fe_u128_add(t7, c); c = fe_u128_shr58_u128(t7); r->d[7] = fe_u128_lo58(t7);
+    t8 = fe_u128_add(t8, c); c = fe_u128_shr57_u128(t8); r->d[8] = fe_u128_lo57(t8);
+    uint64_t r0 = r->d[0] + fe_u128_lo58(c);
+    r->d[0] = r0 & FE521_MASK58;
+    r->d[1] += fe_u128_shr58(c) + (r0 >> 58);
 }
 
 static void fe521_sqr_n(fe521_t *r, const fe521_t *a, size_t n) {
@@ -442,12 +538,41 @@ static uint64_t fe521_is_zero_mask(const fe521_t *a) {
     return ct_eq_mask_u64(acc, 0ULL);
 }
 
+/*
+ * Fast variable-time zero check for weakly-reduced public field elements
+ * (d[0], d[2..7] <= MASK58, d[8] <= MASK57, d[1] <= 2^58 + 2048).
+ */
+static inline int fe521_is_zero_vartime_wr(const fe521_t *a) {
+    if (a->d[1] <= FE521_MASK58 && a->d[2] != 0ULL && a->d[2] != FE521_MASK58) {
+        return 0;
+    }
+    fe521_t fa = *a;
+    fe521_freeze(&fa);
+    uint64_t acc = 0;
+    for (size_t i = 0; i < 9; ++i) {
+        acc |= fa.d[i];
+    }
+    return acc == 0ULL;
+}
+
+static inline int fe521_is_literal_one(const fe521_t *a) {
+    return a->d[0] == 1ULL &&
+           (a->d[1] | a->d[2] | a->d[3] | a->d[4] |
+            a->d[5] | a->d[6] | a->d[7] | a->d[8]) == 0ULL;
+}
+
 /* ============================================================================
  * Complete Constant-Time Projective Formulas (Renes-Costello-Batina 2015/1060)
  * ============================================================================ */
 
 static void pt521_set_inf(pt521_proj_t *p) {
     memset(p, 0, sizeof(*p));
+    p->Y.d[0] = 1ULL;
+}
+
+static inline void pt521_jac_set_inf(pt521_jac_t *p) {
+    memset(p, 0, sizeof(*p));
+    p->X.d[0] = 1ULL;
     p->Y.d[0] = 1ULL;
 }
 
@@ -559,6 +684,290 @@ static void pt521_rcb_dbl(pt521_proj_t *r, const pt521_proj_t *p1) {
     r->Z = Z3;
 }
 
+/* RCB Algorithm 5: complete mixed addition for y^2 = x^3 - 3*x + B (p2 affine, Z2 = 1) */
+static void pt521_rcb_madd(pt521_proj_t *r, const pt521_proj_t *p1, const pt521_aff_t *p2) {
+    fe521_t t0, t1, t2, t3, t4, X3, Y3, Z3;
+
+    fe521_mul(&t0, &p1->X, &p2->X);
+    fe521_mul(&t1, &p1->Y, &p2->Y);
+
+    fe521_add_nr(&t3, &p1->X, &p1->Y);
+    fe521_add_nr(&t4, &p2->X, &p2->Y);
+    fe521_mul(&t3, &t3, &t4);
+    fe521_add_nr(&t4, &t0, &t1);
+    fe521_sub4(&t3, &t3, &t4);
+
+    fe521_mul(&t4, &p2->Y, &p1->Z);
+    fe521_add_nr(&t4, &t4, &p1->Y);
+
+    fe521_mul(&Y3, &p2->X, &p1->Z);
+    fe521_add_nr(&Y3, &Y3, &p1->X);
+
+    fe521_mul(&Z3, &FE521_B, &p1->Z);
+    fe521_sub2(&X3, &Y3, &Z3);
+    fe521_mul3_nr(&X3, &X3);
+    fe521_sub_nr4(&Z3, &t1, &X3);
+    fe521_add_nr(&X3, &t1, &X3);
+
+    fe521_mul(&Y3, &FE521_B, &Y3);
+    fe521_mul3_nr(&t2, &p1->Z);
+    fe521_sub_nr4(&Y3, &Y3, &t2);
+    fe521_sub2(&Y3, &Y3, &t0);
+    fe521_mul3_nr(&Y3, &Y3);
+
+    fe521_mul3_nr(&t0, &t0);
+    fe521_sub_nr4(&t0, &t0, &t2);
+
+    fe521_mul(&t1, &t4, &Y3);
+    fe521_mul(&t2, &t0, &Y3);
+    fe521_mul(&Y3, &X3, &Z3);
+    fe521_add(&Y3, &Y3, &t2);
+    fe521_mul(&X3, &t3, &X3);
+    fe521_sub2(&X3, &X3, &t1);
+    fe521_mul(&Z3, &t4, &Z3);
+    fe521_mul(&t1, &t3, &t0);
+    fe521_add(&Z3, &Z3, &t1);
+
+    r->X = X3;
+    r->Y = Y3;
+    r->Z = Z3;
+}
+
+/* ============================================================================
+ * Jacobian Coordinates (a = -3) for Public Variable-Time Verification & MSM
+ *   Affine (x, y) <-> Jacobian (X, Y, Z) with x = X / Z^2, y = Y / Z^3
+ * ============================================================================ */
+
+/* Jacobian doubling dbl-2001-b (a = -3): 3M + 5S */
+static void pt521_jac_dbl(pt521_jac_t *r, const pt521_jac_t *p1) {
+    fe521_t delta, gamma, beta, alpha, t1, t2, X3, Y3, Z3;
+
+    fe521_sqr(&delta, &p1->Z);
+    fe521_sqr(&gamma, &p1->Y);
+    fe521_mul(&beta, &p1->X, &gamma);
+    fe521_sub_nr2(&t1, &p1->X, &delta);
+    fe521_add_nr(&t2, &p1->X, &delta);
+    fe521_mul(&alpha, &t1, &t2);
+    fe521_mul3_nr(&alpha, &alpha);
+    fe521_sqr(&X3, &alpha);
+    fe521_mul8_nr(&t2, &beta);
+    fe521_sub16(&X3, &X3, &t2);
+    fe521_add_nr(&Z3, &p1->Y, &p1->Z);
+    fe521_sqr(&Z3, &Z3);
+    fe521_sub_nr2(&Z3, &Z3, &gamma);
+    fe521_sub2(&Z3, &Z3, &delta);
+    fe521_mul4_nr(&t1, &beta);
+    fe521_sub_nr2(&t1, &t1, &X3);
+    fe521_mul(&Y3, &alpha, &t1);
+    fe521_sqr(&t2, &gamma);
+    fe521_mul8_nr(&t2, &t2);
+    fe521_sub16(&Y3, &Y3, &t2);
+
+    r->X = X3;
+    r->Y = Y3;
+    r->Z = Z3;
+}
+
+/* Jacobian mixed addition madd-2007-bl (p2 affine, Z2 = 1): 7M + 4S */
+static void pt521_jac_madd(pt521_jac_t *r, const pt521_jac_t *p1, const pt521_aff_t *p2) {
+    if (fe521_is_zero_vartime_wr(&p1->Z)) {
+        r->X = p2->X;
+        r->Y = p2->Y;
+        r->Z = FE521_ONE;
+        return;
+    }
+
+    fe521_t Z1Z1, U2, S2, H, HH, I, J, rr, V, t1, t2, X3, Y3, Z3;
+    fe521_sqr(&Z1Z1, &p1->Z);
+    fe521_mul(&U2, &p2->X, &Z1Z1);
+    fe521_mul(&S2, &p1->Z, &Z1Z1);
+    fe521_mul(&S2, &p2->Y, &S2);
+    fe521_sub2(&H, &U2, &p1->X);
+    if (fe521_is_zero_vartime_wr(&H)) {
+        fe521_sub2(&rr, &S2, &p1->Y);
+        if (fe521_is_zero_vartime_wr(&rr)) {
+            pt521_jac_dbl(r, p1);
+        } else {
+            pt521_jac_set_inf(r);
+        }
+        return;
+    }
+
+    fe521_sqr(&HH, &H);
+    fe521_mul4_nr(&I, &HH);
+    fe521_mul(&J, &H, &I);
+    fe521_sub_nr2(&rr, &S2, &p1->Y);
+    fe521_mul2_nr(&rr, &rr);
+    fe521_mul(&V, &p1->X, &I);
+    fe521_sqr(&X3, &rr);
+    fe521_mul2_nr(&t1, &V);
+    fe521_add_nr(&t1, &t1, &J);
+    fe521_sub8(&X3, &X3, &t1);
+    fe521_sub_nr2(&t1, &V, &X3);
+    fe521_mul(&Y3, &rr, &t1);
+    fe521_mul(&t2, &p1->Y, &J);
+    fe521_mul2_nr(&t2, &t2);
+    fe521_sub4(&Y3, &Y3, &t2);
+    fe521_add_nr(&t1, &p1->Z, &H);
+    fe521_sqr(&Z3, &t1);
+    fe521_sub_nr2(&Z3, &Z3, &Z1Z1);
+    fe521_sub2(&Z3, &Z3, &HH);
+
+    r->X = X3;
+    r->Y = Y3;
+    r->Z = Z3;
+}
+
+/* Jacobian general addition add-2007-bl: 11M + 5S */
+static void pt521_jac_add(pt521_jac_t *r, const pt521_jac_t *p1, const pt521_jac_t *p2) {
+    if (fe521_is_zero_vartime_wr(&p1->Z)) {
+        *r = *p2;
+        return;
+    }
+    if (fe521_is_zero_vartime_wr(&p2->Z)) {
+        *r = *p1;
+        return;
+    }
+
+    fe521_t Z1Z1, Z2Z2, U1, U2, S1, S2, H, I, J, rr, V, t1, t2, X3, Y3, Z3;
+    fe521_sqr(&Z1Z1, &p1->Z);
+    fe521_sqr(&Z2Z2, &p2->Z);
+    fe521_mul(&U1, &p1->X, &Z2Z2);
+    fe521_mul(&U2, &p2->X, &Z1Z1);
+    fe521_mul(&t1, &p2->Z, &Z2Z2);
+    fe521_mul(&S1, &p1->Y, &t1);
+    fe521_mul(&t2, &p1->Z, &Z1Z1);
+    fe521_mul(&S2, &p2->Y, &t2);
+    fe521_sub2(&H, &U2, &U1);
+    if (fe521_is_zero_vartime_wr(&H)) {
+        fe521_sub2(&rr, &S2, &S1);
+        if (fe521_is_zero_vartime_wr(&rr)) {
+            pt521_jac_dbl(r, p1);
+        } else {
+            pt521_jac_set_inf(r);
+        }
+        return;
+    }
+
+    fe521_mul2_nr(&t1, &H);
+    fe521_sqr(&I, &t1);
+    fe521_mul(&J, &H, &I);
+    fe521_sub_nr2(&rr, &S2, &S1);
+    fe521_mul2_nr(&rr, &rr);
+    fe521_mul(&V, &U1, &I);
+    fe521_sqr(&X3, &rr);
+    fe521_mul2_nr(&t1, &V);
+    fe521_add_nr(&t1, &t1, &J);
+    fe521_sub8(&X3, &X3, &t1);
+    fe521_sub_nr2(&t1, &V, &X3);
+    fe521_mul(&Y3, &rr, &t1);
+    fe521_mul(&t2, &S1, &J);
+    fe521_mul2_nr(&t2, &t2);
+    fe521_sub4(&Y3, &Y3, &t2);
+    fe521_add_nr(&t1, &p1->Z, &p2->Z);
+    fe521_sqr(&Z3, &t1);
+    fe521_sub_nr2(&Z3, &Z3, &Z1Z1);
+    fe521_sub_nr2(&Z3, &Z3, &Z2Z2);
+    fe521_mul(&Z3, &Z3, &H);
+
+    r->X = X3;
+    r->Y = Y3;
+    r->Z = Z3;
+}
+
+static void pt521_proj_to_jac(pt521_jac_t *out, const pt521_proj_t *in) {
+    if (fe521_is_zero_vartime_wr(&in->Z)) {
+        pt521_jac_set_inf(out);
+        return;
+    }
+    if (fe521_is_literal_one(&in->Z)) {
+        out->X = in->X;
+        out->Y = in->Y;
+        out->Z = FE521_ONE;
+        return;
+    }
+    fe521_t z2;
+    fe521_sqr(&z2, &in->Z);
+    fe521_mul(&out->X, &in->X, &in->Z);
+    fe521_mul(&out->Y, &in->Y, &z2);
+    out->Z = in->Z;
+}
+
+static void pt521_jac_to_proj(pt521_proj_t *out, const pt521_jac_t *in) {
+    if (fe521_is_zero_vartime_wr(&in->Z)) {
+        pt521_set_inf(out);
+        return;
+    }
+    if (fe521_is_literal_one(&in->Z)) {
+        out->X = in->X;
+        out->Y = in->Y;
+        out->Z = FE521_ONE;
+        return;
+    }
+    fe521_t z2;
+    fe521_sqr(&z2, &in->Z);
+    fe521_mul(&out->X, &in->X, &in->Z);
+    out->Y = in->Y;
+    fe521_mul(&out->Z, &z2, &in->Z);
+}
+
+/* Batch-convert n non-infinity Jacobian points to affine with one inversion. */
+static void pt521_jac_batch_to_aff(pt521_aff_t *aff_out,
+                                   const pt521_jac_t *pts,
+                                   fe521_t *pref,
+                                   size_t n) {
+    if (n == 0) return;
+
+    fe521_t prod = FE521_ONE;
+    for (size_t i = 0; i < n; ++i) {
+        pref[i] = prod;
+        if (!fe521_is_zero_vartime_wr(&pts[i].Z) && !fe521_is_literal_one(&pts[i].Z)) {
+            fe521_mul(&prod, &prod, &pts[i].Z);
+        }
+    }
+
+    fe521_t inv_acc;
+    if (fe521_is_literal_one(&prod)) {
+        inv_acc = FE521_ONE;
+    } else {
+        fe521_inv_ct(&inv_acc, &prod);
+    }
+
+    for (size_t rev = 0; rev < n; ++rev) {
+        size_t i = n - 1U - rev;
+        if (fe521_is_zero_vartime_wr(&pts[i].Z)) {
+            memset(&aff_out[i], 0, sizeof(aff_out[i]));
+        } else if (fe521_is_literal_one(&pts[i].Z)) {
+            aff_out[i].X = pts[i].X;
+            aff_out[i].Y = pts[i].Y;
+        } else {
+            fe521_t zi, zi2, zi3;
+            fe521_mul(&zi, &inv_acc, &pref[i]);
+            fe521_mul(&inv_acc, &inv_acc, &pts[i].Z);
+            fe521_sqr(&zi2, &zi);
+            fe521_mul(&zi3, &zi2, &zi);
+            fe521_mul(&aff_out[i].X, &pts[i].X, &zi2);
+            fe521_mul(&aff_out[i].Y, &pts[i].Y, &zi3);
+        }
+    }
+}
+
+/* Constant-time 16-entry affine point table lookup (touches all 16 entries) */
+static void pt521_select_16_aff_ct(pt521_aff_t *out,
+                                   const pt521_aff_t table[16],
+                                   uint64_t idx) {
+    pt521_aff_t acc;
+    memset(&acc, 0, sizeof(acc));
+    for (uint64_t k = 0; k < 16ULL; ++k) {
+        uint64_t mask = ct_eq_mask_u64(k, idx);
+        for (size_t i = 0; i < 9; ++i) {
+            acc.X.d[i] |= table[k].X.d[i] & mask;
+            acc.Y.d[i] |= table[k].Y.d[i] & mask;
+        }
+    }
+    *out = acc;
+}
+
 /* Constant-time 16-entry projective point table lookup (touches all 16 entries) */
 static void pt521_select_16_ct(pt521_proj_t *out,
                                const pt521_proj_t table[16],
@@ -581,25 +990,66 @@ static void pt521_select_16_ct(pt521_proj_t *out,
  * ============================================================================ */
 
 p521_ctx_t *p521_backend_ctx_create(void) {
-    p521_ctx_t *ctx = calloc(1, sizeof(*ctx));
-    if (!ctx) return NULL;
+    enum {
+        COMB_COUNT = 26U * 16U,
+        TOP_OFFSET = COMB_COUNT,
+        WNAF_OFFSET = COMB_COUNT + 2U,
+        TOTAL_PTS = COMB_COUNT + 2U + 64U
+    };
 
-    pt521_proj_t base;
+    p521_ctx_t *ctx = calloc(1, sizeof(*ctx));
+    pt521_jac_t *jac_pts = calloc(TOTAL_PTS, sizeof(*jac_pts));
+    pt521_aff_t *aff_pts = calloc(TOTAL_PTS, sizeof(*aff_pts));
+    fe521_t *pref = calloc(TOTAL_PTS, sizeof(*pref));
+    if (!ctx || !jac_pts || !aff_pts || !pref) {
+        free(ctx);
+        free(jac_pts);
+        free(aff_pts);
+        free(pref);
+        return NULL;
+    }
+
+    pt521_jac_t base;
     base.X = FE521_GX;
     base.Y = FE521_GY;
     base.Z = FE521_ONE;
 
-    for (size_t j = 0; j < 33U; ++j) {
-        pt521_set_inf(&ctx->g_comb[j][0]);
-        ctx->g_comb[j][1] = base;
-        pt521_rcb_dbl(&ctx->g_comb[j][2], &base);
-        for (size_t d = 3; d < 16U; ++d) {
-            pt521_rcb_add(&ctx->g_comb[j][d], &ctx->g_comb[j][d - 1U], &base);
+    for (size_t j = 0; j < 26U; ++j) {
+        pt521_jac_t *row = &jac_pts[j * 16U];
+        row[0] = base;
+        pt521_jac_dbl(&row[1], &base);
+        for (size_t d = 2; d < 16U; ++d) {
+            pt521_jac_add(&row[d], &row[d - 1U], &base);
         }
+        /* row[15] = 16 * base = 2^4 * base; 16 more doublings -> 2^20 * base */
+        base = row[15];
         for (int b = 0; b < 16; ++b) {
-            pt521_rcb_dbl(&base, &base);
+            pt521_jac_dbl(&base, &base);
         }
     }
+    /* base = 2^520 * G */
+    jac_pts[TOP_OFFSET] = base;
+    pt521_jac_dbl(&jac_pts[TOP_OFFSET + 1U], &base);
+
+    /* Odd multiples of G: 1G, 3G, ..., 127G */
+    pt521_jac_t two_g = jac_pts[1]; /* 2 * G */
+    jac_pts[WNAF_OFFSET] = jac_pts[0]; /* 1 * G */
+    for (size_t k = 1; k < 64U; ++k) {
+        pt521_jac_add(&jac_pts[WNAF_OFFSET + k], &jac_pts[WNAF_OFFSET + k - 1U], &two_g);
+    }
+
+    pt521_jac_batch_to_aff(aff_pts, jac_pts, pref, TOTAL_PTS);
+
+    for (size_t j = 0; j < 26U; ++j) {
+        memcpy(ctx->g_comb[j], &aff_pts[j * 16U], 16U * sizeof(pt521_aff_t));
+    }
+    ctx->g_comb_top[0] = aff_pts[TOP_OFFSET];
+    ctx->g_comb_top[1] = aff_pts[TOP_OFFSET + 1U];
+    memcpy(ctx->g_wnaf, &aff_pts[WNAF_OFFSET], 64U * sizeof(pt521_aff_t));
+
+    free(jac_pts);
+    free(aff_pts);
+    free(pref);
     return ctx;
 }
 
@@ -883,6 +1333,34 @@ int p521_point_has_odd_y(p521_ctx_t *ctx, const p521_point_t *p) {
     return odd;
 }
 
+int p521_point_verify_xonly_even(p521_ctx_t *ctx, const p521_point_t *p,
+                                 const uint8_t expected_x[P521_XONLY_PUBKEY_SIZE]) {
+    if (!ctx || !p || !expected_x) return 0;
+    if (!p521_fe_is_canonical(ctx, expected_x)) return 0;
+    if (fe521_is_zero_vartime_wr(&p->pt.Z)) return 0;
+
+    /* Fast projective x-check: X == expected_x * Z (mod p) before inverting Z */
+    fe521_t rx, rhs, diff;
+    fe521_from_bytes(&rx, expected_x);
+    if (fe521_is_literal_one(&p->pt.Z)) {
+        fe521_sub2(&diff, &p->pt.X, &rx);
+        if (!fe521_is_zero_vartime_wr(&diff)) return 0;
+        fe521_t y = p->pt.Y;
+        fe521_freeze(&y);
+        return (y.d[0] & 1ULL) == 0ULL;
+    }
+
+    fe521_mul(&rhs, &rx, &p->pt.Z);
+    fe521_sub2(&diff, &p->pt.X, &rhs);
+    if (!fe521_is_zero_vartime_wr(&diff)) return 0;
+
+    fe521_t zi, y;
+    fe521_inv_ct(&zi, &p->pt.Z);
+    fe521_mul(&y, &p->pt.Y, &zi);
+    fe521_freeze(&y);
+    return (y.d[0] & 1ULL) == 0ULL;
+}
+
 p521_status_t p521_point_add(p521_ctx_t *ctx, p521_point_t *r,
                              const p521_point_t *a, const p521_point_t *b) {
     if (!ctx || !r || !a || !b) return P521_ERR_INVALID_ARG;
@@ -899,31 +1377,91 @@ p521_status_t p521_point_neg(p521_ctx_t *ctx, p521_point_t *r, const p521_point_
     return P521_OK;
 }
 
+static inline void pt521_cmov_proj_ct(pt521_proj_t *dst, const pt521_proj_t *src, uint64_t mask) {
+    for (size_t i = 0; i < 9; ++i) {
+        dst->X.d[i] = (dst->X.d[i] & ~mask) | (src->X.d[i] & mask);
+        dst->Y.d[i] = (dst->Y.d[i] & ~mask) | (src->Y.d[i] & mask);
+        dst->Z.d[i] = (dst->Z.d[i] & ~mask) | (src->Z.d[i] & mask);
+    }
+}
+
+/* Constant-time signed 5-bit Booth recoding of 521-bit scalar k into 104 digits + top digit */
+static void scalar_recode_s5_ct(uint64_t mag[104], uint64_t neg_mask[104],
+                                uint64_t *top_out, const p521_scalar_t *k) {
+    uint64_t carry = 0ULL;
+    for (size_t m = 0; m < 104U; ++m) {
+        size_t bit_pos = m * 5U;
+        size_t limb_idx = bit_pos / 64U;
+        unsigned int shift = (unsigned int)(bit_pos % 64U);
+        uint64_t val = k->d[limb_idx] >> shift;
+        if (shift > 59U) {
+            val |= k->d[limb_idx + 1U] << (64U - shift);
+        }
+        uint64_t raw = (val & 0x1FULL) + carry; /* 0..32 */
+        carry = (raw + 15ULL) >> 5;             /* 1 iff raw >= 17 */
+        uint64_t nm = ct_barrier_u64(0ULL - carry);
+        mag[m] = (raw & ~nm) | ((32ULL - raw) & nm); /* 0..16 */
+        neg_mask[m] = nm;
+    }
+    *top_out = ((k->d[8] >> 8) & 1ULL) + carry; /* 0..2 */
+}
+
 p521_status_t p521_point_mul_gen(p521_ctx_t *ctx, p521_point_t *r, const p521_scalar_t *k) {
     if (!ctx || !r || !k) return P521_ERR_INVALID_ARG;
 
-    pt521_proj_t acc, sel;
+    uint64_t mag[104];
+    uint64_t neg_mask[104];
+    uint64_t top_d = 0ULL;
+    scalar_recode_s5_ct(mag, neg_mask, &top_d, k);
+
+    pt521_proj_t acc, tmp;
+    pt521_aff_t sel;
+    fe521_t neg_y;
     pt521_set_inf(&acc);
+
     for (int s = 3; s >= 0; --s) {
         if (s < 3) {
             pt521_rcb_dbl(&acc, &acc);
             pt521_rcb_dbl(&acc, &acc);
             pt521_rcb_dbl(&acc, &acc);
             pt521_rcb_dbl(&acc, &acc);
+            pt521_rcb_dbl(&acc, &acc);
         }
-        unsigned int s_shift = (unsigned int)s * 4U;
-        for (size_t j = 0; j < 33U; ++j) {
-            size_t limb_idx = j >> 2;
-            unsigned int shift = (unsigned int)((j & 3U) * 16U) + s_shift;
-            uint64_t nib = (k->d[limb_idx] >> shift) & 0xFULL;
-            pt521_select_16_ct(&sel, ctx->g_comb[j], nib);
-            pt521_rcb_add(&acc, &acc, &sel);
+        for (size_t j = 0; j < 26U; ++j) {
+            size_t m = j * 4U + (size_t)s;
+            uint64_t d = mag[m];
+            uint64_t nm = neg_mask[m];
+            uint64_t nz = ct_nonzero_mask_u64(d);
+            uint64_t idx = (d - 1ULL) & nz;
+
+            pt521_select_16_aff_ct(&sel, ctx->g_comb[j], idx);
+            fe521_neg(&neg_y, &sel.Y);
+            for (size_t i = 0; i < 9; ++i) {
+                sel.Y.d[i] = (sel.Y.d[i] & ~nm) | (neg_y.d[i] & nm);
+            }
+            pt521_rcb_madd(&tmp, &acc, &sel);
+            pt521_cmov_proj_ct(&acc, &tmp, nz);
         }
     }
 
+    /* Handle top_d * 2^520 * G where top_d in {0, 1, 2} */
+    uint64_t top_nz = ct_nonzero_mask_u64(top_d);
+    uint64_t top_two = ct_eq_mask_u64(top_d, 2ULL);
+    for (size_t i = 0; i < 9; ++i) {
+        sel.X.d[i] = (ctx->g_comb_top[0].X.d[i] & ~top_two) | (ctx->g_comb_top[1].X.d[i] & top_two);
+        sel.Y.d[i] = (ctx->g_comb_top[0].Y.d[i] & ~top_two) | (ctx->g_comb_top[1].Y.d[i] & top_two);
+    }
+    pt521_rcb_madd(&tmp, &acc, &sel);
+    pt521_cmov_proj_ct(&acc, &tmp, top_nz);
+
     r->pt = acc;
+    p521_backend_memzero(mag, sizeof(mag));
+    p521_backend_memzero(neg_mask, sizeof(neg_mask));
+    p521_backend_memzero(&top_d, sizeof(top_d));
     p521_backend_memzero(&acc, sizeof(acc));
+    p521_backend_memzero(&tmp, sizeof(tmp));
     p521_backend_memzero(&sel, sizeof(sel));
+    p521_backend_memzero(&neg_y, sizeof(neg_y));
     return P521_OK;
 }
 
@@ -987,61 +1525,107 @@ static uint32_t scalar_extract_window(const p521_scalar_t *s, size_t bit_pos, un
     return (uint32_t)(val & ((1U << w) - 1U));
 }
 
-/* Variable-time signed-digit w=5 scalar mul for public verification points */
-static void mul_public_w5(pt521_proj_t *out, const p521_scalar_t *s, const pt521_proj_t *p) {
-    size_t bits = scalar_bit_length(s);
-    if (bits == 0 || fe521_is_zero_mask(&p->Z)) {
-        pt521_set_inf(out);
-        return;
+/* Variable-time width-w NAF recoding for public scalars (w in 4..8, max 522 digits) */
+static size_t scalar_to_wnaf(int8_t naf[522], const p521_scalar_t *s, unsigned int w) {
+    uint64_t d[10];
+    int top = -1;
+    for (int i = 0; i < 9; ++i) {
+        d[i] = s->d[i];
+        if (d[i] != 0ULL) top = i;
     }
+    d[9] = 0ULL;
+    if (top < 0) return 0;
 
-    /* pos_tbl[d - 1] = d * P for d in 1..16 */
-    pt521_proj_t pos_tbl[16];
-    pos_tbl[0] = *p;
-    pt521_rcb_dbl(&pos_tbl[1], &pos_tbl[0]);
-    for (size_t d = 2; d < 16U; ++d) {
-        pt521_rcb_add(&pos_tbl[d], &pos_tbl[d - 1U], &pos_tbl[0]);
+    uint64_t mask = (1ULL << w) - 1ULL;
+    int32_t half = (int32_t)(1U << (w - 1U));
+    int32_t full = (int32_t)(1U << w);
+    size_t pos = 0;
+
+    while (top >= 0 && pos < 522U) {
+        if ((d[0] & 1ULL) != 0ULL) {
+            int32_t val = (int32_t)(d[0] & mask);
+            if (val >= half) {
+                val -= full;
+                uint64_t add = (uint64_t)(-val);
+                uint64_t prev = d[0];
+                d[0] += add;
+                if (d[0] < prev) {
+                    for (int i = 1; i < 10; ++i) {
+                        if (++d[i] != 0ULL) {
+                            if (i > top) top = i;
+                            break;
+                        }
+                    }
+                }
+            } else {
+                d[0] -= (uint64_t)val;
+            }
+            naf[pos] = (int8_t)val;
+        } else {
+            naf[pos] = 0;
+        }
+        ++pos;
+
+        for (int i = 0; i < top; ++i) {
+            d[i] = (d[i] >> 1) | (d[i + 1] << 63);
+        }
+        d[top] >>= 1;
+        while (top >= 0 && d[top] == 0ULL) {
+            --top;
+        }
     }
+    return pos;
+}
 
-    enum { W = 5U, HALF = 16U, BASE_WINS = 105U };
-    int8_t digits[BASE_WINS + 1U];
+/* Variable-time public k * G using the precomputed signed 5-bit affine comb in Jacobian */
+static void mul_gen_vartime_jac(pt521_jac_t *out, const p521_ctx_t *ctx, const p521_scalar_t *k) {
+    pt521_jac_set_inf(out);
+    if (!k || p521_scalar_is_zero(k)) return;
+
+    int8_t digits[104];
     uint32_t carry = 0U;
-    size_t top_win = 0;
-    for (size_t win = 0; win < BASE_WINS; ++win) {
-        uint32_t raw = scalar_extract_window(s, win * W, W) + carry;
-        if (raw > HALF) {
-            digits[win] = (int8_t)((int32_t)raw - 32);
+    for (size_t m = 0; m < 104U; ++m) {
+        uint32_t raw = scalar_extract_window(k, m * 5U, 5U) + carry;
+        if (raw > 16U) {
+            digits[m] = (int8_t)((int32_t)raw - 32);
             carry = 1U;
         } else {
-            digits[win] = (int8_t)raw;
+            digits[m] = (int8_t)raw;
             carry = 0U;
         }
-        if (digits[win] != 0) top_win = win;
     }
-    digits[BASE_WINS] = (int8_t)carry;
-    if (carry != 0U) top_win = BASE_WINS;
+    uint32_t top_d = (uint32_t)((k->d[8] >> 8) & 1ULL) + carry;
 
-    pt521_proj_t acc;
-    pt521_set_inf(&acc);
-    for (size_t w_rev = 0; w_rev <= top_win; ++w_rev) {
-        size_t win = top_win - w_rev;
-        if (w_rev > 0) {
-            for (unsigned int b = 0; b < W; ++b) {
-                pt521_rcb_dbl(&acc, &acc);
+    pt521_jac_t acc;
+    pt521_jac_set_inf(&acc);
+    for (int s = 3; s >= 0; --s) {
+        if (s < 3 && !fe521_is_zero_vartime_wr(&acc.Z)) {
+            pt521_jac_dbl(&acc, &acc);
+            pt521_jac_dbl(&acc, &acc);
+            pt521_jac_dbl(&acc, &acc);
+            pt521_jac_dbl(&acc, &acc);
+            pt521_jac_dbl(&acc, &acc);
+        }
+        for (size_t j = 0; j < 26U; ++j) {
+            int8_t d = digits[j * 4U + (size_t)s];
+            if (d > 0) {
+                pt521_jac_madd(&acc, &acc, &ctx->g_comb[j][(size_t)d - 1U]);
+            } else if (d < 0) {
+                pt521_aff_t neg_pt = ctx->g_comb[j][(size_t)(-d) - 1U];
+                fe521_neg(&neg_pt.Y, &neg_pt.Y);
+                pt521_jac_madd(&acc, &acc, &neg_pt);
             }
         }
-        int8_t d = digits[win];
-        if (d > 0) {
-            pt521_rcb_add(&acc, &acc, &pos_tbl[(size_t)d - 1U]);
-        } else if (d < 0) {
-            pt521_proj_t neg_entry = pos_tbl[(size_t)(-d) - 1U];
-            fe521_neg(&neg_entry.Y, &neg_entry.Y);
-            pt521_rcb_add(&acc, &acc, &neg_entry);
-        }
+    }
+    if (top_d == 1U) {
+        pt521_jac_madd(&acc, &acc, &ctx->g_comb_top[0]);
+    } else if (top_d == 2U) {
+        pt521_jac_madd(&acc, &acc, &ctx->g_comb_top[1]);
     }
     *out = acc;
 }
 
+/* Strauss simultaneous wNAF in Jacobian coordinates for public g_scalar * G + p_scalar * P */
 p521_status_t p521_point_mul_add(p521_ctx_t *ctx, p521_point_t *r,
                                  const p521_scalar_t *g_scalar,
                                  const p521_scalar_t *p_scalar,
@@ -1049,46 +1633,304 @@ p521_status_t p521_point_mul_add(p521_ctx_t *ctx, p521_point_t *r,
     if (!ctx || !r) return P521_ERR_INVALID_ARG;
     if (p_scalar && !p) return P521_ERR_INVALID_ARG;
 
-    p521_point_t g_pt;
-    pt521_set_inf(&g_pt.pt);
-    if (g_scalar && !p521_scalar_is_zero(g_scalar)) {
-        p521_status_t st = p521_point_mul_gen(ctx, &g_pt, g_scalar);
-        if (st != P521_OK) return st;
+    int has_g = (g_scalar != NULL) && !p521_scalar_is_zero(g_scalar);
+    int has_p = (p_scalar != NULL) && !p521_scalar_is_zero(p_scalar) &&
+                !fe521_is_zero_vartime_wr(&p->pt.Z);
+
+    if (!has_g && !has_p) {
+        pt521_set_inf(&r->pt);
+        return P521_OK;
     }
 
-    pt521_proj_t p_pt;
-    pt521_set_inf(&p_pt);
-    if (p_scalar && !p521_scalar_is_zero(p_scalar)) {
-        mul_public_w5(&p_pt, p_scalar, &p->pt);
+    /* Fast comb path when there is no P term (or P term has scalar 1) */
+    if (!has_p) {
+        pt521_jac_t g_acc;
+        mul_gen_vartime_jac(&g_acc, ctx, g_scalar);
+        pt521_jac_to_proj(&r->pt, &g_acc);
+        return P521_OK;
+    }
+    if (p521_scalar_is_one(p_scalar)) {
+        pt521_jac_t acc;
+        if (has_g) {
+            mul_gen_vartime_jac(&acc, ctx, g_scalar);
+        } else {
+            pt521_jac_set_inf(&acc);
+        }
+        if (fe521_is_literal_one(&p->pt.Z)) {
+            pt521_aff_t p_aff = { p->pt.X, p->pt.Y };
+            pt521_jac_madd(&acc, &acc, &p_aff);
+        } else {
+            pt521_jac_t p_jac;
+            pt521_proj_to_jac(&p_jac, &p->pt);
+            pt521_jac_add(&acc, &acc, &p_jac);
+        }
+        pt521_jac_to_proj(&r->pt, &acc);
+        return P521_OK;
     }
 
-    pt521_rcb_add(&r->pt, &g_pt.pt, &p_pt);
+    int8_t g_naf[522];
+    int8_t p_naf[522];
+    size_t g_len = has_g ? scalar_to_wnaf(g_naf, g_scalar, 8U) : 0U;
+    size_t p_len = scalar_to_wnaf(p_naf, p_scalar, 5U);
+    size_t max_len = (g_len > p_len) ? g_len : p_len;
+
+    int p_is_aff = fe521_is_literal_one(&p->pt.Z);
+    pt521_aff_t p_aff = { p->pt.X, p->pt.Y };
+
+    /* Odd multiples of P in Jacobian: p_tbl[k] = (2*k + 1) * P for k in 0..7 */
+    pt521_jac_t p_tbl[8];
+    pt521_jac_t two_p;
+    pt521_proj_to_jac(&p_tbl[0], &p->pt);
+    pt521_jac_dbl(&two_p, &p_tbl[0]);
+    for (size_t k = 1; k < 8U; ++k) {
+        pt521_jac_add(&p_tbl[k], &p_tbl[k - 1U], &two_p);
+    }
+
+    pt521_jac_t acc;
+    pt521_jac_set_inf(&acc);
+
+    for (size_t rev = 0; rev < max_len; ++rev) {
+        size_t bit = max_len - 1U - rev;
+        if (!fe521_is_zero_vartime_wr(&acc.Z)) {
+            pt521_jac_dbl(&acc, &acc);
+        }
+        if (bit < g_len) {
+            int8_t gd = g_naf[bit];
+            if (gd > 0) {
+                pt521_jac_madd(&acc, &acc, &ctx->g_wnaf[(size_t)(gd - 1) >> 1]);
+            } else if (gd < 0) {
+                pt521_aff_t neg_g = ctx->g_wnaf[(size_t)(-gd - 1) >> 1];
+                fe521_neg(&neg_g.Y, &neg_g.Y);
+                pt521_jac_madd(&acc, &acc, &neg_g);
+            }
+        }
+        if (bit < p_len) {
+            int8_t pd = p_naf[bit];
+            if (pd == 1 && p_is_aff) {
+                pt521_jac_madd(&acc, &acc, &p_aff);
+            } else if (pd == -1 && p_is_aff) {
+                pt521_aff_t neg_p = p_aff;
+                fe521_neg(&neg_p.Y, &neg_p.Y);
+                pt521_jac_madd(&acc, &acc, &neg_p);
+            } else if (pd > 0) {
+                pt521_jac_add(&acc, &acc, &p_tbl[(size_t)(pd - 1) >> 1]);
+            } else if (pd < 0) {
+                pt521_jac_t neg_p = p_tbl[(size_t)(-pd - 1) >> 1];
+                fe521_neg(&neg_p.Y, &neg_p.Y);
+                pt521_jac_add(&acc, &acc, &neg_p);
+            }
+        }
+    }
+
+    pt521_jac_to_proj(&r->pt, &acc);
     return P521_OK;
 }
 
 p521_status_t p521_point_mul_u32(p521_ctx_t *ctx, p521_point_t *r,
                                  uint32_t scalar_u32, const p521_point_t *p) {
     if (!ctx || !r || !p) return P521_ERR_INVALID_ARG;
-    if (scalar_u32 == 0U || p521_point_is_infinity(ctx, p)) {
+    if (scalar_u32 == 0U || fe521_is_zero_vartime_wr(&p->pt.Z)) {
         return p521_point_set_infinity(ctx, r);
     }
     if (scalar_u32 == 1U) {
         return (r == p) ? P521_OK : p521_point_copy(r, p);
     }
 
-    pt521_proj_t base = p->pt;
-    pt521_proj_t acc = base;
+    int is_aff = fe521_is_literal_one(&p->pt.Z);
+    pt521_aff_t base_aff = { p->pt.X, p->pt.Y };
+    pt521_jac_t base_jac, acc;
+    pt521_proj_to_jac(&base_jac, &p->pt);
+    acc = base_jac;
+
     int top_bit = 31;
     while (top_bit > 0 && ((scalar_u32 >> (unsigned int)top_bit) & 1U) == 0U) {
         --top_bit;
     }
     for (int bit = top_bit - 1; bit >= 0; --bit) {
-        pt521_rcb_dbl(&acc, &acc);
+        pt521_jac_dbl(&acc, &acc);
         if (((scalar_u32 >> (unsigned int)bit) & 1U) != 0U) {
-            pt521_rcb_add(&acc, &acc, &base);
+            if (is_aff) {
+                pt521_jac_madd(&acc, &acc, &base_aff);
+            } else {
+                pt521_jac_add(&acc, &acc, &base_jac);
+            }
         }
     }
-    r->pt = acc;
+    pt521_jac_to_proj(&r->pt, &acc);
+    return P521_OK;
+}
+
+/* Batch-convert n projective points (Z != 0) to affine with at most one inversion. */
+static void pt521_proj_batch_to_aff(pt521_aff_t *aff_out,
+                                    uint8_t *is_inf_out,
+                                    p521_point_t *const *points,
+                                    fe521_t *pref,
+                                    size_t n) {
+    fe521_t prod = FE521_ONE;
+    for (size_t i = 0; i < n; ++i) {
+        pref[i] = prod;
+        if (fe521_is_zero_vartime_wr(&points[i]->pt.Z)) {
+            is_inf_out[i] = 1U;
+        } else {
+            is_inf_out[i] = 0U;
+            if (!fe521_is_literal_one(&points[i]->pt.Z)) {
+                fe521_mul(&prod, &prod, &points[i]->pt.Z);
+            }
+        }
+    }
+
+    fe521_t inv_acc;
+    if (fe521_is_literal_one(&prod)) {
+        inv_acc = FE521_ONE;
+    } else {
+        fe521_inv_ct(&inv_acc, &prod);
+    }
+
+    for (size_t rev = 0; rev < n; ++rev) {
+        size_t i = n - 1U - rev;
+        if (is_inf_out[i]) {
+            memset(&aff_out[i], 0, sizeof(aff_out[i]));
+        } else if (fe521_is_literal_one(&points[i]->pt.Z)) {
+            aff_out[i].X = points[i]->pt.X;
+            aff_out[i].Y = points[i]->pt.Y;
+        } else {
+            fe521_t zi;
+            fe521_mul(&zi, &inv_acc, &pref[i]);
+            fe521_mul(&inv_acc, &inv_acc, &points[i]->pt.Z);
+            fe521_mul(&aff_out[i].X, &points[i]->pt.X, &zi);
+            fe521_mul(&aff_out[i].Y, &points[i]->pt.Y, &zi);
+        }
+    }
+}
+
+/* Interleaved Jacobian Strauss wNAF with batch-affine odd multiples for small n_terms */
+static p521_status_t msm_strauss_jac(p521_ctx_t *ctx, p521_point_t *r,
+                                     const p521_scalar_t *g_scalar,
+                                     size_t n_terms,
+                                     const p521_scalar_t *scalars,
+                                     p521_point_t *const *points) {
+    size_t active_idx[40];
+    size_t unit_idx[40];
+    size_t n_active = 0;
+    size_t n_unit = 0;
+
+    for (size_t i = 0; i < n_terms; ++i) {
+        if (fe521_is_zero_vartime_wr(&points[i]->pt.Z) || p521_scalar_is_zero(&scalars[i])) {
+            continue;
+        }
+        if (p521_scalar_is_one(&scalars[i])) {
+            unit_idx[n_unit++] = i;
+        } else {
+            active_idx[n_active++] = i;
+        }
+    }
+
+    int has_g = (g_scalar != NULL) && !p521_scalar_is_zero(g_scalar);
+    pt521_jac_t acc;
+    pt521_jac_set_inf(&acc);
+
+    if (n_active == 0) {
+        if (has_g) {
+            mul_gen_vartime_jac(&acc, ctx, g_scalar);
+        }
+        for (size_t u = 0; u < n_unit; ++u) {
+            const pt521_proj_t *up = &points[unit_idx[u]]->pt;
+            if (fe521_is_literal_one(&up->Z)) {
+                pt521_aff_t ap = { up->X, up->Y };
+                pt521_jac_madd(&acc, &acc, &ap);
+            } else {
+                pt521_jac_t jp;
+                pt521_proj_to_jac(&jp, up);
+                pt521_jac_add(&acc, &acc, &jp);
+            }
+        }
+        pt521_jac_to_proj(&r->pt, &acc);
+        return P521_OK;
+    }
+
+    unsigned int w = (n_active <= 3U) ? 5U : 4U;
+    size_t table_sz = (size_t)1U << (w - 2U); /* 8 for w=5, 4 for w=4 */
+    size_t total_tbl = n_active * table_sz;
+
+    pt521_jac_t *jac_tbl = calloc(total_tbl, sizeof(*jac_tbl));
+    pt521_aff_t *aff_tbl = calloc(total_tbl, sizeof(*aff_tbl));
+    fe521_t *pref = calloc(total_tbl, sizeof(*pref));
+    int8_t *nafs = calloc(n_active * 522U, sizeof(*nafs));
+    size_t naf_len[40];
+
+    if (!jac_tbl || !aff_tbl || !pref || !nafs) {
+        free(jac_tbl);
+        free(aff_tbl);
+        free(pref);
+        free(nafs);
+        return P521_ERR_ALLOC;
+    }
+
+    int8_t g_naf[522];
+    size_t g_len = has_g ? scalar_to_wnaf(g_naf, g_scalar, 8U) : 0U;
+    size_t max_len = g_len;
+
+    for (size_t k = 0; k < n_active; ++k) {
+        size_t idx = active_idx[k];
+        naf_len[k] = scalar_to_wnaf(&nafs[k * 522U], &scalars[idx], w);
+        if (naf_len[k] > max_len) max_len = naf_len[k];
+
+        pt521_jac_t *row = &jac_tbl[k * table_sz];
+        pt521_jac_t two_p;
+        pt521_proj_to_jac(&row[0], &points[idx]->pt);
+        pt521_jac_dbl(&two_p, &row[0]);
+        for (size_t j = 1; j < table_sz; ++j) {
+            pt521_jac_add(&row[j], &row[j - 1U], &two_p);
+        }
+    }
+
+    pt521_jac_batch_to_aff(aff_tbl, jac_tbl, pref, total_tbl);
+
+    for (size_t rev = 0; rev < max_len; ++rev) {
+        size_t bit = max_len - 1U - rev;
+        if (!fe521_is_zero_vartime_wr(&acc.Z)) {
+            pt521_jac_dbl(&acc, &acc);
+        }
+        if (bit < g_len) {
+            int8_t gd = g_naf[bit];
+            if (gd > 0) {
+                pt521_jac_madd(&acc, &acc, &ctx->g_wnaf[(size_t)(gd - 1) >> 1]);
+            } else if (gd < 0) {
+                pt521_aff_t neg_g = ctx->g_wnaf[(size_t)(-gd - 1) >> 1];
+                fe521_neg(&neg_g.Y, &neg_g.Y);
+                pt521_jac_madd(&acc, &acc, &neg_g);
+            }
+        }
+        for (size_t k = 0; k < n_active; ++k) {
+            if (bit >= naf_len[k]) continue;
+            int8_t d = nafs[k * 522U + bit];
+            if (d > 0) {
+                pt521_jac_madd(&acc, &acc, &aff_tbl[k * table_sz + ((size_t)(d - 1) >> 1)]);
+            } else if (d < 0) {
+                pt521_aff_t neg_p = aff_tbl[k * table_sz + ((size_t)(-d - 1) >> 1)];
+                fe521_neg(&neg_p.Y, &neg_p.Y);
+                pt521_jac_madd(&acc, &acc, &neg_p);
+            }
+        }
+    }
+
+    for (size_t u = 0; u < n_unit; ++u) {
+        const pt521_proj_t *up = &points[unit_idx[u]]->pt;
+        if (fe521_is_literal_one(&up->Z)) {
+            pt521_aff_t ap = { up->X, up->Y };
+            pt521_jac_madd(&acc, &acc, &ap);
+        } else {
+            pt521_jac_t jp;
+            pt521_proj_to_jac(&jp, up);
+            pt521_jac_add(&acc, &acc, &jp);
+        }
+    }
+
+    pt521_jac_to_proj(&r->pt, &acc);
+    free(jac_tbl);
+    free(aff_tbl);
+    free(pref);
+    free(nafs);
     return P521_OK;
 }
 
@@ -1102,7 +1944,10 @@ p521_status_t p521_point_msm(p521_ctx_t *ctx, p521_point_t *r,
 
     if (n_terms == 0) {
         if (g_scalar && !p521_scalar_is_zero(g_scalar)) {
-            return p521_point_mul_gen(ctx, r, g_scalar);
+            pt521_jac_t g_acc;
+            mul_gen_vartime_jac(&g_acc, ctx, g_scalar);
+            pt521_jac_to_proj(&r->pt, &g_acc);
+            return P521_OK;
         }
         return p521_point_set_infinity(ctx, r);
     }
@@ -1120,21 +1965,27 @@ p521_status_t p521_point_msm(p521_ctx_t *ctx, p521_point_t *r,
 
     if (max_bits == 0) {
         if (g_scalar && !p521_scalar_is_zero(g_scalar)) {
-            return p521_point_mul_gen(ctx, r, g_scalar);
+            pt521_jac_t g_acc;
+            mul_gen_vartime_jac(&g_acc, ctx, g_scalar);
+            pt521_jac_to_proj(&r->pt, &g_acc);
+            return P521_OK;
         }
         return p521_point_set_infinity(ctx, r);
     }
 
-    unsigned int w = 4U;
-    if (n_terms >= 512U) {
-        w = 7U;
-    } else if (n_terms >= 96U) {
-        w = 6U;
-    } else if (n_terms >= 24U) {
-        w = 5U;
+    /* Small-N crossover: interleaved Jacobian Strauss beats Pippenger bucket overhead */
+    if (n_terms <= 36U) {
+        return msm_strauss_jac(ctx, r, g_scalar, n_terms, scalars, points);
     }
 
-    /* Signed-digit Pippenger: digits in [-2^(w-1), +2^(w-1)] => only 2^(w-1) buckets */
+    unsigned int w = 5U;
+    if (n_terms >= 400U) {
+        w = 7U;
+    } else if (n_terms >= 144U) {
+        w = 6U;
+    }
+
+    /* Signed-digit Jacobian Pippenger with affine inputs: digits in [-2^(w-1), +2^(w-1)] */
     uint32_t half = 1U << (w - 1U);
     size_t n_buckets = (size_t)half;
     size_t base_windows = (max_bits + w - 1U) / w;
@@ -1143,22 +1994,50 @@ p521_status_t p521_point_msm(p521_ctx_t *ctx, p521_point_t *r,
         return P521_ERR_INVALID_ARG;
     }
 
-    pt521_proj_t *buckets = calloc(n_buckets, sizeof(*buckets));
-    pt521_proj_t *neg_pts = calloc(n_terms, sizeof(*neg_pts));
+    pt521_jac_t *buckets = calloc(n_buckets, sizeof(*buckets));
+    uint8_t *used = calloc(n_buckets, sizeof(*used));
+    pt521_aff_t *aff_pts = calloc(n_terms, sizeof(*aff_pts));
+    pt521_aff_t *neg_aff_pts = calloc(n_terms, sizeof(*neg_aff_pts));
+    uint8_t *is_inf = calloc(n_terms, sizeof(*is_inf));
+    fe521_t *pref = calloc(n_terms, sizeof(*pref));
+    size_t *term_top_win = calloc(n_terms, sizeof(*term_top_win));
+    uint8_t *term_mode = calloc(n_terms, sizeof(*term_mode)); /* 0=skip, 1=unit, 2=active */
     int8_t *digits = calloc(n_terms * n_windows, sizeof(*digits));
-    if (!buckets || !neg_pts || !digits) {
+    if (!buckets || !used || !aff_pts || !neg_aff_pts || !is_inf ||
+        !pref || !term_top_win || !term_mode || !digits) {
         free(buckets);
-        free(neg_pts);
+        free(used);
+        free(aff_pts);
+        free(neg_aff_pts);
+        free(is_inf);
+        free(pref);
+        free(term_top_win);
+        free(term_mode);
         free(digits);
         return P521_ERR_ALLOC;
     }
 
+    pt521_proj_batch_to_aff(aff_pts, is_inf, points, pref, n_terms);
+
     size_t top_active_win = 0;
+    int any_active = 0;
     for (size_t i = 0; i < n_terms; ++i) {
+        if (is_inf[i]) continue;
+        size_t bl = scalar_bit_length(&scalars[i]);
+        if (bl == 0) continue;
+        if (bl == 1 && scalars[i].d[0] == 1ULL) {
+            term_mode[i] = 1U;
+            continue;
+        }
+
+        term_mode[i] = 2U;
+        any_active = 1;
+        size_t term_base = (bl + w - 1U) / w;
         uint32_t carry = 0U;
         int need_neg = 0;
+        size_t top_w = 0;
         int8_t *row = digits + i * n_windows;
-        for (size_t win = 0; win < base_windows; ++win) {
+        for (size_t win = 0; win < term_base; ++win) {
             uint32_t raw = scalar_extract_window(&scalars[i], win * w, w) + carry;
             if (raw > half) {
                 row[win] = (int8_t)((int32_t)raw - (int32_t)(1U << w));
@@ -1168,76 +2047,114 @@ p521_status_t p521_point_msm(p521_ctx_t *ctx, p521_point_t *r,
                 row[win] = (int8_t)raw;
                 carry = 0U;
             }
-            if (row[win] != 0 && win > top_active_win) top_active_win = win;
+            if (row[win] != 0) top_w = win;
         }
-        row[base_windows] = (int8_t)carry;
-        if (carry != 0U && base_windows > top_active_win) top_active_win = base_windows;
+        if (carry != 0U) {
+            row[term_base] = (int8_t)carry;
+            top_w = term_base;
+        }
+        term_top_win[i] = top_w;
+        if (top_w > top_active_win) top_active_win = top_w;
 
         if (need_neg) {
-            neg_pts[i] = points[i]->pt;
-            fe521_neg(&neg_pts[i].Y, &neg_pts[i].Y);
+            neg_aff_pts[i].X = aff_pts[i].X;
+            fe521_neg(&neg_aff_pts[i].Y, &aff_pts[i].Y);
         }
     }
 
-    pt521_proj_t acc, running, win_sum;
-    pt521_set_inf(&acc);
+    pt521_jac_t acc, running, win_sum;
+    pt521_jac_set_inf(&acc);
 
-    size_t active_windows = top_active_win + 1U;
-    for (size_t win_rev = 0; win_rev < active_windows; ++win_rev) {
-        size_t win = active_windows - 1U - win_rev;
-        if (win_rev > 0) {
-            for (unsigned int d = 0; d < w; ++d) {
-                pt521_rcb_dbl(&acc, &acc);
+    if (any_active) {
+        size_t active_windows = top_active_win + 1U;
+        for (size_t win_rev = 0; win_rev < active_windows; ++win_rev) {
+            size_t win = active_windows - 1U - win_rev;
+            if (win_rev > 0 && !fe521_is_zero_vartime_wr(&acc.Z)) {
+                for (unsigned int d = 0; d < w; ++d) {
+                    pt521_jac_dbl(&acc, &acc);
+                }
+            }
+
+            memset(used, 0, n_buckets);
+
+            for (size_t i = 0; i < n_terms; ++i) {
+                if (term_mode[i] != 2U || win > term_top_win[i]) continue;
+                int8_t d = digits[i * n_windows + win];
+                if (d == 0) continue;
+                const pt521_aff_t *ap;
+                size_t idx;
+                if (d > 0) {
+                    idx = (size_t)d - 1U;
+                    ap = &aff_pts[i];
+                } else {
+                    idx = (size_t)(-d) - 1U;
+                    ap = &neg_aff_pts[i];
+                }
+                if (!used[idx]) {
+                    buckets[idx].X = ap->X;
+                    buckets[idx].Y = ap->Y;
+                    buckets[idx].Z = FE521_ONE;
+                    used[idx] = 1U;
+                } else {
+                    pt521_jac_madd(&buckets[idx], &buckets[idx], ap);
+                }
+            }
+
+            int running_valid = 0;
+            int win_valid = 0;
+            for (size_t b_rev = 0; b_rev < n_buckets; ++b_rev) {
+                size_t b = n_buckets - 1U - b_rev;
+                if (used[b]) {
+                    if (!running_valid) {
+                        running = buckets[b];
+                        running_valid = 1;
+                    } else if (fe521_is_literal_one(&buckets[b].Z)) {
+                        pt521_aff_t b_aff = { buckets[b].X, buckets[b].Y };
+                        pt521_jac_madd(&running, &running, &b_aff);
+                    } else {
+                        pt521_jac_add(&running, &running, &buckets[b]);
+                    }
+                }
+                if (running_valid) {
+                    if (!win_valid) {
+                        win_sum = running;
+                        win_valid = 1;
+                    } else if (fe521_is_literal_one(&running.Z)) {
+                        pt521_aff_t r_aff = { running.X, running.Y };
+                        pt521_jac_madd(&win_sum, &win_sum, &r_aff);
+                    } else {
+                        pt521_jac_add(&win_sum, &win_sum, &running);
+                    }
+                }
+            }
+
+            if (win_valid) {
+                pt521_jac_add(&acc, &acc, &win_sum);
             }
         }
+    }
 
-        for (size_t b = 0; b < n_buckets; ++b) {
-            pt521_set_inf(&buckets[b]);
+    for (size_t i = 0; i < n_terms; ++i) {
+        if (term_mode[i] == 1U) {
+            pt521_jac_madd(&acc, &acc, &aff_pts[i]);
         }
-
-        for (size_t i = 0; i < n_terms; ++i) {
-            int8_t d = digits[i * n_windows + win];
-            if (d > 0) {
-                size_t idx = (size_t)d - 1U;
-                pt521_rcb_add(&buckets[idx], &buckets[idx], &points[i]->pt);
-            } else if (d < 0) {
-                size_t idx = (size_t)(-d) - 1U;
-                pt521_rcb_add(&buckets[idx], &buckets[idx], &neg_pts[i]);
-            }
-        }
-
-        pt521_set_inf(&running);
-        pt521_set_inf(&win_sum);
-        int running_inf = 1;
-        for (size_t b_rev = 0; b_rev < n_buckets; ++b_rev) {
-            const pt521_proj_t *bpt = &buckets[n_buckets - 1U - b_rev];
-            if (!fe521_is_zero_mask(&bpt->Z)) {
-                pt521_rcb_add(&running, &running, bpt);
-                running_inf = 0;
-            }
-            if (!running_inf) {
-                pt521_rcb_add(&win_sum, &win_sum, &running);
-            }
-        }
-
-        pt521_rcb_add(&acc, &acc, &win_sum);
     }
 
     if (g_scalar && !p521_scalar_is_zero(g_scalar)) {
-        p521_point_t g_term;
-        p521_status_t gst = p521_point_mul_gen(ctx, &g_term, g_scalar);
-        if (gst != P521_OK) {
-            free(digits);
-            free(neg_pts);
-            free(buckets);
-            return gst;
-        }
-        pt521_rcb_add(&acc, &acc, &g_term.pt);
+        pt521_jac_t g_term;
+        mul_gen_vartime_jac(&g_term, ctx, g_scalar);
+        pt521_jac_add(&acc, &acc, &g_term);
     }
 
-    r->pt = acc;
-    free(digits);
-    free(neg_pts);
+    pt521_jac_to_proj(&r->pt, &acc);
     free(buckets);
+    free(used);
+    free(aff_pts);
+    free(neg_aff_pts);
+    free(is_inf);
+    free(pref);
+    free(term_top_win);
+    free(term_mode);
+    free(digits);
     return P521_OK;
 }

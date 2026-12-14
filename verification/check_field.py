@@ -10,12 +10,15 @@ import re
 
 SOURCE = Path(__file__).resolve().parents[1] / "src/backend_openssl.c"
 RADIX = 1 << 58
-# After carry propagation only limb 1 can have a small excess.
-LIMITS = [RADIX - 1, RADIX + 31] + [RADIX - 1] * 6 + [RADIX // 2 - 1]
+# Normalized output limbs have limb 1 at most RADIX + 2048; unreduced lazy-add
+# inputs into fe521_mul / fe521_sqr may have limb magnitudes up to 8x normalized.
+MAX_LAZY_MAG = 8
+NORM_LIMITS = [RADIX - 1, RADIX + 2048] + [RADIX - 1] * 6 + [RADIX // 2 - 1]
+LAZY_LIMITS = [MAX_LAZY_MAG * lim for lim in NORM_LIMITS]
 
 
 def function(source, name):
-    bodies = re.findall(rf"static void {name}\([^)]*\) \{{\n(.*?)\n\}}", source, re.S)
+    bodies = re.findall(rf"static (?:inline )?void {name}\([^)]*\) \{{\n(.*?)\n\}}", source, re.S)
     if len(bodies) != 1:
         raise ValueError(f"Expected one definition of {name}")
     return bodies[0]
@@ -53,11 +56,11 @@ def check_columns(source, square):
         for item in statement.strip().removeprefix("uint64_t ").split(","):
             label, arg, index, shift = re.fullmatch(
                 r"(\w+) = ([ab])d\[([0-8])\] << ([12])", item.strip()).groups()
-            if label in factors or (LIMITS[int(index)] << int(shift)) >= 2**64:
+            if label in factors or (LAZY_LIMITS[int(index)] << int(shift)) >= 2**64:
                 raise ValueError(f"Invalid scaled limb {label}")
             factors[label] = (arg, int(index), 1 << int(shift))
 
-    rows = ("fe_u128_t t0 =" + formulas).split("uint64_t c;", 1)[0].strip().split(";")
+    rows = ("fe_u128_t t0 =" + formulas).split("fe_u128_t c;", 1)[0].strip().split(";")
     if len(rows) != 10 or rows[-1]:
         raise ValueError(f"{name} must have nine columns")
     expected = [Counter() for _ in range(9)]
@@ -76,13 +79,15 @@ def check_columns(source, square):
         if actual != expected[k]:
             raise ValueError(f"{name} column {k} differs from modular convolution")
         # Products and intermediate sums are nonnegative, so the final sum bounds each.
-        total = carry + sum(c * LIMITS[i] * LIMITS[j] for (i, j), c in actual.items())
+        total = carry + sum(c * LAZY_LIMITS[i] * LAZY_LIMITS[j] for (i, j), c in actual.items())
         carry = total >> (57 if k == 8 else 58)
-        if total >= 2**128 or carry >= 2**64:
-            raise ValueError(f"{name} column {k} exceeds the accumulator or carry width")
-    wrap = RADIX - 1 + carry
-    if wrap >= 2**64 or RADIX - 1 + (wrap >> 58) > LIMITS[1]:
-        raise ValueError(f"{name} final wrap exceeds limb bounds")
+        if total >= 2**128 or carry >= 2**128:
+            raise ValueError(f"{name} column {k} exceeds the 128-bit accumulator width")
+    # Final wrap splits 128-bit carry c into lo58 (added to r->d[0]) and shr58 (added to r->d[1]).
+    r0 = (RADIX - 1) + (carry & (RADIX - 1))
+    r1 = (RADIX - 1) + (carry >> 58) + (r0 >> 58)
+    if r0 >= 2**64 or (carry >> 58) >= 2**64 or r1 > NORM_LIMITS[1]:
+        raise ValueError(f"{name} final wrap exceeds normalized limb bounds")
 
 
 def check_inverse(source):
@@ -103,4 +108,4 @@ if __name__ == "__main__":
     check_columns(source, square=False)
     check_columns(source, square=True)
     check_inverse(source)
-    print("Verified 18 field columns, conditional carry bounds and the inversion exponent.")
+    print("Verified 18 field columns, 8x lazy carry bounds and the inversion exponent.")
