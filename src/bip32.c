@@ -50,6 +50,7 @@ p521_status_t p521_bip32_xpub_from_xprv(p521_ctx_t *ctx,
                                         const p521_bip32_xprv_t *xprv) {
     if (!ctx || !xpub_out || !xprv) return P521_ERR_INVALID_ARG;
 
+    memset(xpub_out, 0, sizeof(*xpub_out));
     p521_status_t st = p521_pubkey_create(ctx, xpub_out->pubkey, xprv->seckey);
     if (st != P521_OK) return st;
 
@@ -192,6 +193,8 @@ p521_status_t p521_bip32_derive_path(p521_ctx_t *ctx,
                                      const char *path) {
     if (!ctx || !out || !master || !path) return P521_ERR_INVALID_ARG;
     if (path[0] != 'm' && path[0] != 'M') return P521_ERR_INVALID_PATH;
+    if (master->depth != 0) return P521_ERR_INVALID_PATH;
+    if (p521_seckey_verify(ctx, master->seckey) != P521_OK) return P521_ERR_INVALID_KEY;
 
     p521_bip32_xprv_t cur = *master;
     const char *p = path + 1;

@@ -189,6 +189,7 @@ typedef struct {
     uint8_t k1[P521_SCALAR_SIZE];
     uint8_t k2[P521_SCALAR_SIZE];
     uint8_t pubkey[P521_PUBKEY_SIZE];
+    uint8_t pubnonce[P521_MUSIG_PUBNONCE_SIZE]; /* Cached R1||R2 for BIP327 self-verify */
 } p521_musig_secnonce_t;
 
 typedef struct {
@@ -197,6 +198,9 @@ typedef struct {
     uint8_t b[P521_SCALAR_SIZE];         /* Nonce coefficient b */
     uint8_t e[P521_SCALAR_SIZE];         /* Challenge scalar e */
     uint8_t Q[P521_PUBKEY_SIZE];         /* Snapshot of aggregate pubkey */
+    uint8_t keyagg_list_hash[P521_HASH_SIZE];
+    uint8_t pk2[P521_PUBKEY_SIZE];
+    int has_pk2;
     uint8_t gacc[P521_SCALAR_SIZE];
     uint8_t tacc[P521_SCALAR_SIZE];
 } p521_musig_session_t;
@@ -218,9 +222,11 @@ p521_status_t p521_musig_keyagg_tweak(p521_ctx_t *ctx,
 
 /**
  * Generate a MuSig2 secret/public nonce pair.
- * session_rand: optional 64-byte randomness (if NULL, fresh CSPRNG bytes are used).
+ * Always samples 64 bytes of fresh CSPRNG randomness; if `session_rand` is non-NULL,
+ * it is mixed into the CSPRNG output as additional hedging entropy.
  * seckey, agg_pk, msg, extra_in: optional domain-binding inputs (may be NULL).
  * pubkey: signer's 67-byte compressed public key (required).
+ * SECURITY: Never copy or serialize `secnonce`.
  */
 p521_status_t p521_musig_nonce_gen(p521_ctx_t *ctx,
                                    p521_musig_secnonce_t *secnonce,

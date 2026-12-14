@@ -259,14 +259,47 @@ static void test_musig2(p521_ctx_t *ctx) {
         psig_ptrs[i] = psigs[i];
     }
 
-    /* Corrupted partial sig must fail verification */
+    /* Corrupted partial sig must fail verification AND must fail partial_sig_agg */
     psigs[1][0] ^= 0x01;
     CHECK(p521_musig_partial_sig_verify(ctx, psigs[1], pubnonces[1], pks[1], &keyagg, &session) == P521_ERR_VERIFY_FAILED);
+    uint8_t bad_final_sig[P521_SIG_SIZE];
+    CHECK(p521_musig_partial_sig_agg(ctx, bad_final_sig, &session, psig_ptrs, N_SIGNERS) == P521_ERR_VERIFY_FAILED);
     psigs[1][0] ^= 0x01;
 
     uint8_t final_sig[P521_SIG_SIZE];
     CHECK(p521_musig_partial_sig_agg(ctx, final_sig, &session, psig_ptrs, N_SIGNERS) == P521_OK);
     CHECK(p521_schnorr_verify(ctx, final_sig, msg, sizeof(msg) - 1, agg_xpk) == P521_OK);
+
+    /* Mismatched seckey vs pubkey in nonce_gen must fail */
+    p521_musig_secnonce_t bad_sn;
+    uint8_t tmp_pn[P521_MUSIG_PUBNONCE_SIZE];
+    CHECK(p521_musig_nonce_gen(ctx, &bad_sn, tmp_pn, NULL, sks[0], pks[1],
+                               agg_xpk, msg, sizeof(msg) - 1, NULL, 0) == P521_ERR_INVALID_KEY);
+
+    /* Repeated static session_rand in musig_nonce_gen must produce distinct nonces */
+    uint8_t static_rand[P521_AUX_RAND_SIZE] = {0x99};
+    p521_musig_secnonce_t sn1, sn2;
+    uint8_t pn1[P521_MUSIG_PUBNONCE_SIZE], pn2[P521_MUSIG_PUBNONCE_SIZE];
+    CHECK(p521_musig_nonce_gen(ctx, &sn1, pn1, static_rand, sks[0], pks[0],
+                               NULL, NULL, 0, NULL, 0) == P521_OK);
+    CHECK(p521_musig_nonce_gen(ctx, &sn2, pn2, static_rand, sks[0], pks[0],
+                               NULL, NULL, 0, NULL, 0) == P521_OK);
+    CHECK(memcmp(pn1, pn2, P521_MUSIG_PUBNONCE_SIZE) != 0);
+    p521_memzero(&sn2, sizeof(sn2));
+
+    /* Desynchronized keyagg (tweaked after nonce_process) must be rejected & wipe secnonce */
+    p521_musig_keyagg_t desync_ka = keyagg;
+    CHECK(p521_musig_keyagg_tweak(ctx, &desync_ka, NULL, NULL, tw1, 0) == P521_OK);
+    uint8_t dummy_psig[P521_MUSIG_PARTIAL_SIZE];
+    CHECK(p521_musig_partial_sig_verify(ctx, psigs[0], pubnonces[0], pks[0], &desync_ka, &session) == P521_ERR_INVALID_ARG);
+    CHECK(p521_musig_partial_sign(ctx, dummy_psig, &sn1, sks[0], &desync_ka, &session) == P521_ERR_INVALID_ARG);
+    CHECK(sn1.magic == 0);
+
+    /* All-zero aggnonce (R' = O -> R = G fallback) must pass nonce_process & fail partial_sig_agg */
+    uint8_t zero_aggnonce[P521_MUSIG_AGGNONCE_SIZE] = {0};
+    p521_musig_session_t inf_sess;
+    CHECK(p521_musig_nonce_process(ctx, &inf_sess, zero_aggnonce, msg, sizeof(msg) - 1, &keyagg) == P521_OK);
+    CHECK(p521_musig_partial_sig_agg(ctx, bad_final_sig, &inf_sess, psig_ptrs, N_SIGNERS) == P521_ERR_VERIFY_FAILED);
 }
 
 /* ============================================================================
@@ -497,10 +530,14 @@ static void test_bip32(p521_ctx_t *ctx) {
     /* Hardened xpub derivation must fail */
     CHECK(p521_bip32_derive_xpub(ctx, &pub_child2, &acct_xpub, P521_BIP32_HARDENED_BIT) == P521_ERR_INVALID_ARG);
 
-    /* Malformed paths must fail */
+    /* Malformed paths and non-master/invalid keys on "m" must fail */
     CHECK(p521_bip32_derive_path(ctx, &child, &master, "44'/0") == P521_ERR_INVALID_PATH);
     CHECK(p521_bip32_derive_path(ctx, &child, &master, "m/44'/") == P521_ERR_INVALID_PATH);
     CHECK(p521_bip32_derive_path(ctx, &child, &master, "m/-1") == P521_ERR_INVALID_PATH);
+    CHECK(p521_bip32_derive_path(ctx, &child, &acct, "m/0") == P521_ERR_INVALID_PATH);
+    p521_bip32_xprv_t zero_master = master;
+    memset(zero_master.seckey, 0, sizeof(zero_master.seckey));
+    CHECK(p521_bip32_derive_path(ctx, &child, &zero_master, "m") == P521_ERR_INVALID_KEY);
 
     /* Sign with derived child key and verify against xpub's x-only key */
     const uint8_t msg[] = "HD derived P-521 Schnorr";

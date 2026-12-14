@@ -39,6 +39,7 @@ Because $n$ is 521 bits (> 512 bits), SHA-512 alone cannot produce unbiased scal
 | FROST DKG PoK | `P521/FROST/dkg_pop` | 98 bytes $\to \bmod n$ |
 | BIP32 master | `P521/BIP32/master` | 162 bytes (98 $\to \bmod n$ + 64 chain code) |
 | BIP32 child | `P521/BIP32/child` | 162 bytes (98 $\to \bmod n$ + 64 chain code) |
+| BIP32 fingerprint | `P521/BIP32/fingerprint` | 4 bytes |
 
 ## 3. BIP340-Style Schnorr Signatures
 
@@ -64,14 +65,17 @@ Because $n$ is 521 bits (> 512 bits), SHA-512 alone cannot produce unbiased scal
 
 - `KeyAgg`: accepts 67-byte compressed public keys, computes `L = tagged_shake256("P521/KeyAgg list", pk_0 || ... || pk_{u-1}, 64)`, applies the BIP327 second-unique-key optimization ($a_i = 1$ for `pk2`), and aggregates $Q = \sum a_i P_i$.
 - `KeyAggTweak`: supports chained plain and x-only tweaks tracking `(gacc, tacc)`.
-- `NonceGen`: derives $(k_1, k_2)$ via `P521/MuSig/nonce` with `rand' = seckey XOR tagged_shake256("P521/MuSig/aux", session_rand, 66)` (if `seckey` provided). Secret nonces are one-shot and zeroized immediately upon `PartialSign`.
-- `NonceProcess` / `PartialSign` / `PartialSigVerify` / `PartialSigAgg`: follows BIP327 parity handling, producing a 132-byte signature verifiable by standard `p521_schnorr_verify`.
+- `NonceGen`: mixes 64 bytes of fresh CSPRNG entropy with optional `session_rand[64]` (`rand = csprng XOR session_rand`), computes `rand' = seckey XOR tagged_shake256("P521/MuSig/aux", rand, 66)` (if `seckey` provided) or `0x0000 || rand` (if `seckey` omitted), and for `idx` in `{0, 1}` derives:
+  `k_{idx+1} = tagged_hash_to_scalar("P521/MuSig/nonce", rand'[66] || uint8(67) || pk[67] || uint8(agg_pk ? 66 : 0) || agg_pk[0 or 66] || uint8(msg ? 1 : 0) || (be64(len(msg)) || msg if msg) || be32(len(extra_in)) || extra_in || uint8(idx))`.
+  Secret nonces are one-shot and zeroized immediately upon `PartialSign`.
+- `NonceProcess` / `PartialSign` / `PartialSigVerify` / `PartialSigAgg`: follows BIP327 parity handling (including `R = G` fallback if `R1 + b*R2 = O`), runs internal self-verification in `PartialSign`, and verifies the final 132-byte signature in `PartialSigAgg`.
 
 ## 6. FROST ($t$-of-$n$ Threshold Schnorr)
 
 - Participant IDs: `uint32_t` in $[1, n - 1]$ (encoded as 4-byte big-endian in hashes).
-- Supports both **Trusted Dealer** keygen and 2-round **Pedersen DKG** (with Schnorr PoK `P521/FROST/dkg_pop` and Feldman VSS verification).
-- 2-round signing with binding factor $\rho_j = \text{tagged\_hash\_to\_scalar}(\text{"P521/FROST/rho"}, \text{compress}(Y) \| \text{be64}(\text{len}(m)) \| m \| B \| \text{be32}(j))$ where $Y$ is the 67-byte compressed group public key and $B$ is the ID-sorted concatenation of `be32(k) || compress(D_k) || compress(E_k)`.
+- Supports both **Trusted Dealer** keygen and 2-round **Pedersen DKG** (with Schnorr PoK `tagged_hash_to_scalar("P521/FROST/dkg_pop", be32(id) || compress(C_0) || compress(R))`, self-package verification, and Feldman VSS verification).
+- `NonceGen`: mixes 64 bytes of fresh CSPRNG entropy with optional `aux_rand[64]` (`rand = csprng XOR aux_rand`) and derives `(d_i, e_i)` for `idx` in `{0, 1}` as `tagged_hash_to_scalar("P521/FROST/nonce", rand[64] || secret_share[66] || uint8(idx))`.
+- 2-round signing verifies the signer's own `(D_i, E_i)` appears unmodified in the commitment list (RFC 9591 §5.2) and computes binding factor $\rho_j = \text{tagged\_hash\_to\_scalar}(\text{"P521/FROST/rho"}, \text{compress}(Y) \| \text{be64}(\text{len}(m)) \| m \| B \| \text{be32}(j))$ where $Y$ is the 67-byte compressed group public key and $B$ is the ID-sorted concatenation of `be32(k) || compress(D_k) || compress(E_k)`.
 - BIP340 parity adjustments on $R$ and group pubkey $Y$ yield a standard 132-byte BIP340 Schnorr signature.
 
 ## 7. BIP32 HD Derivation
@@ -79,3 +83,4 @@ Because $n$ is 521 bits (> 512 bits), SHA-512 alone cannot produce unbiased scal
 - Extended keys carry a 64-byte chain code (`P521_BIP32_CHAINCODE_SIZE`).
 - Master: `I = tagged_shake256("P521/BIP32/master", seed, 162)`; `sk = I[0..97] mod n`, `cc = I[98..161]`.
 - Child: `I = tagged_shake256("P521/BIP32/child", parent_cc || data, 162)` where `data` is `0x00 || sk[66] || be32(idx)` (hardened) or `pk[67] || be32(idx)` (normal); `tweak = I[0..97] mod n`, `child_cc = I[98..161]`.
+- Parent fingerprint: `tagged_shake256("P521/BIP32/fingerprint", parent_pk[67], 4)`.
