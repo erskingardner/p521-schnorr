@@ -24,14 +24,18 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(P521_CUSTOM_RNG)
-extern p521_status_t p521_custom_rand_bytes(uint8_t *out, size_t len);
-#elif defined(_WIN32)
+#if defined(_WIN32)
 #include <windows.h>
+#if !defined(P521_CUSTOM_RNG)
 #include <bcrypt.h>
-#elif defined(__linux__)
+#endif
+#elif !defined(P521_CUSTOM_RNG) && defined(__linux__) && !defined(__ANDROID__)
 #include <errno.h>
 #include <sys/random.h>
+#endif
+
+#if defined(P521_CUSTOM_RNG)
+extern p521_status_t p521_custom_rand_bytes(uint8_t *out, size_t len);
 #endif
 
 /* ============================================================================
@@ -1600,21 +1604,15 @@ p521_status_t p521_backend_rand_bytes(uint8_t *out, size_t len) {
     }
     return st;
 #elif defined(_WIN32)
-    size_t done = 0;
-    while (done < len) {
-        size_t rem = len - done;
-        ULONG chunk = rem > (size_t)UINT32_MAX ? (ULONG)UINT32_MAX : (ULONG)rem;
-        NTSTATUS status = BCryptGenRandom(NULL, out + done, chunk,
-                                          BCRYPT_USE_SYSTEM_PREFERRED_RNG);
-        if (status < 0) {
-            p521_backend_memzero(out, len);
-            return P521_ERR_BACKEND;
-        }
-        done += (size_t)chunk;
+    NTSTATUS status = BCryptGenRandom(NULL, out, (ULONG)len,
+                                      BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+    if (status < 0) {
+        p521_backend_memzero(out, len);
+        return P521_ERR_BACKEND;
     }
     return P521_OK;
-#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || \
-      defined(__NetBSD__) || defined(__DragonFly__)
+#elif defined(__APPLE__) || defined(__ANDROID__) || defined(__FreeBSD__) || \
+      defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__)
     arc4random_buf(out, len);
     return P521_OK;
 #elif defined(__linux__)
@@ -1654,7 +1652,11 @@ int p521_backend_ct_memcmp(const void *a, const void *b, size_t len) {
  * ============================================================================ */
 
 #if defined(P521_INTERNAL_TESTING)
+#if defined(_MSC_VER)
+static __declspec(thread) size_t point_alloc_countdown;
+#else
 static _Thread_local size_t point_alloc_countdown;
+#endif
 
 void p521_test_fail_nth_point_alloc(size_t n) {
     point_alloc_countdown = n;

@@ -218,7 +218,7 @@ p521_status_t p521_tagged_final_challenge(p521_ctx_t *ctx, p521_tagged_ctx_t *t,
                                           p521_scalar_t *out);
 
 /**
- * Dual counter-mode tagged SHA-512 context for 1024-bit wide scalar derivation:
+ * Dual domain-prefixed tagged SHA-512 context for 1024-bit wide scalar derivation:
  *   hi = H_tag(0x00 || data)
  *   lo = H_tag(0x01 || data)
  *   scalar = int_be(hi || lo) mod n   (bias < 2^-503)

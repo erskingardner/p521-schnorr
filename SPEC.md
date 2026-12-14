@@ -27,7 +27,7 @@ All hashing uses **SHA-512** (FIPS 180-4, 64-byte digest, 128-byte block size):
 - `tagged_challenge(msg)` (SHRINCSnet exact challenge):
   1. `h = tagged_sha512("P521Schnorr/challenge", msg)` (64 bytes, 512 bits)
   2. Return `int_from_be_bytes(h)` directly without $\bmod n$ reduction (since $2^{512} < n$, every 512-bit digest is already canonical in $[0, n - 1]$).
-- `tagged_wide_scalar(tag, msg)` (counter-mode 1024-bit wide reduction):
+- `tagged_wide_scalar(tag, msg)` (domain-prefixed 1024-bit wide reduction):
   1. `hi = tagged_sha512(tag, 0x00 || msg)` (64 bytes)
   2. `lo = tagged_sha512(tag, 0x01 || msg)` (64 bytes)
   3. Return `int_from_be_bytes(hi || lo) mod n` (1024 bits reduced modulo 521-bit $n$; statistical bias $< 2^{-503}$).
@@ -82,7 +82,7 @@ All hashing uses **SHA-512** (FIPS 180-4, 64-byte digest, 128-byte block size):
 - `KeyAggTweak(Q, gacc, tacc, t, is_xonly)`:
   1. If `is_xonly` and $y(Q)$ is odd: $Q \leftarrow -Q$, `gacc <- -gacc mod n`, `tacc <- -tacc mod n`.
   2. $Q \leftarrow Q + t \cdot G$ (fail if $Q = \mathcal{O}$), `tacc <- (tacc + t) mod n`.
-- `NonceGen`: mixes 32 bytes of fresh CSPRNG entropy with optional `session_rand[32]` (`rand = csprng XOR session_rand`), computes `rand' = tagged_sha512("P521Schnorr/MuSig/aux", seckey[66] || rand[32])` (64 bytes, if `seckey` provided) or `(0x00 * 32) || rand[32]` (64 bytes, if `seckey` omitted), and for `idx` in `{0, 1}` derives:
+- `NonceGen`: mixes 32 bytes of fresh CSPRNG entropy with optional `session_rand[32]` (`rand = csprng XOR session_rand`), computes `rand' = tagged_sha512("P521Schnorr/MuSig/aux", seckey[66] || rand[32])` (64 bytes, if `seckey` provided; matching SHRINCSnet's `H_aux(d || aux)` construction because P-521 scalars are 66 bytes while SHA-512 outputs 64 bytes) or `(0x00 * 32) || rand[32]` (64 bytes, if `seckey` omitted), and for `idx` in `{0, 1}` derives:
   `k_{idx+1} = tagged_wide_scalar("P521Schnorr/MuSig/nonce", rand'[64] || uint8(67) || pk[67] || uint8(agg_pk ? 66 : 0) || agg_pk[0 or 66] || uint8(msg ? 1 : 0) || (be64(len(msg)) || msg if msg) || be32(len(extra_in)) || extra_in || uint8(idx))`.
   Public nonce is `compress(k_1 * G) || compress(k_2 * G)` (134 bytes). Secret nonces are one-shot and zeroized immediately upon `PartialSign`.
 - `NonceAgg`: sums $R_{1,\text{agg}} = \sum R_{i,1}$ and $R_{2,\text{agg}} = \sum R_{i,2}$, encoding $\mathcal{O}$ as 67 zero bytes (`0x00 * 67`).

@@ -68,7 +68,7 @@ def exchange(peer, mode):
     with sp.Popen([peer, mode], stdin=sp.PIPE, stdout=sp.PIPE) as proc:
         try:
             require(proc.stdout.read(4) == struct.pack(">I", 3), "Missing profile 3 announcement")
-            proc.stdin.write(struct.pack(">II", 3, 3))  # Coordinator and signer 2
+            proc.stdin.write(struct.pack(">II", 3, 3))  # Coordinator and signer 2 both announce profile 3
             proc.stdin.flush()
             cm = proc.stdout.read(142)
             require(len(cm) == 142 and cm[:8] == struct.pack(">II", 3, 1), "Bad commitment header")

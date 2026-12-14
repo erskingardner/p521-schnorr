@@ -374,7 +374,10 @@ void p521_tagged_final(p521_tagged_ctx_t *t, uint8_t out[P521_HASH_SIZE]) {
 
 p521_status_t p521_tagged_final_challenge(p521_ctx_t *ctx, p521_tagged_ctx_t *t,
                                           p521_scalar_t *out) {
-    if (!ctx || !t || !out) return P521_ERR_INVALID_ARG;
+    if (!ctx || !t || !out) {
+        if (t) p521_backend_memzero(t, sizeof(*t));
+        return P521_ERR_INVALID_ARG;
+    }
     /* SHA-512 produces 512 bits (< 2^520 < n), so left-padding with 2 zero bytes
      * yields the canonical challenge integer directly with no mod n reduction. */
     uint8_t padded[P521_SCALAR_SIZE];
@@ -415,7 +418,10 @@ void p521_tagged_wide_update_u64_be(p521_tagged_wide_ctx_t *w, uint64_t v) {
 
 p521_status_t p521_tagged_wide_final_scalar(p521_ctx_t *ctx, p521_tagged_wide_ctx_t *w,
                                             p521_scalar_t *out) {
-    if (!ctx || !w || !out) return P521_ERR_INVALID_ARG;
+    if (!ctx || !w || !out) {
+        if (w) p521_backend_memzero(w, sizeof(*w));
+        return P521_ERR_INVALID_ARG;
+    }
     uint8_t wide[P521_WIDE_SCALAR_SIZE];
     p521_tagged_final(&w->hi, wide);
     p521_tagged_final(&w->lo, wide + P521_HASH_SIZE);

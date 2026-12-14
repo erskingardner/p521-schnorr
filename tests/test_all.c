@@ -160,6 +160,90 @@ static void test_sha512_fips_vectors(void) {
     CHECK(p521_tagged_hash("P521Schnorr/BIP32/fingerprint", (const uint8_t *)"pk", 2, full, 64) == P521_OK);
     CHECK(p521_tagged_hash("P521Schnorr/BIP32/fingerprint", (const uint8_t *)"pk", 2, trunc4, 4) == P521_OK);
     CHECK(memcmp(full, trunc4, 4) == 0);
+
+    /* Padding & block boundary lengths (111, 113, 127, 128, 129): one-shot & streaming */
+    {
+        static const size_t lens[5] = { 111U, 113U, 127U, 128U, 129U };
+        static const char *const exp_hex[5] = {
+            "a1a111449b198d9b1f538bad7f3fc1022b3a5b1a5e90a0bc860de8512746cbc3"
+            "1599e6c834de3a3235327af0b51ff57bf7acf1974a73014d9c3953812edc7c8d",
+            "61b2e77db697dfe5571fff3ed06bd60c41e1e7b7c08a80de01cb16526d9a9a52"
+            "d690dfbe792278a60f6e2b4c57a97c729773f26e258d2393890c985d645f6715",
+            "eab89674feaa34e27aebeeff3c0a4d70070bb872d5e9f186cf1dbbdee517b6e3"
+            "5724d629ff025a5b07185e911ada7e3c8acf830aa0e4f71777bd2d44f504f7f0",
+            "1dffd5e3adb71d45d2245939665521ae001a317a03720a45732ba1900ca3b835"
+            "1fc5c9b4ca513eba6f80bc7b1d1fdad4abd13491cb824d61b08d8c0e1561b3f7",
+            "1d9da57fbbdab09afb3506ab2d223d06109d65c1c8ad197f50138f714bc4c3f2"
+            "fe5787922639c680acad1c651f955990425954ce2cba0c5cc83f2667d878eb0f"
+        };
+        uint8_t msg[129];
+        for (size_t i = 0; i < sizeof(msg); ++i) msg[i] = (uint8_t)i;
+        for (size_t k = 0; k < 5U; ++k) {
+            hex_to_bytes(exp, sizeof(exp), exp_hex[k]);
+            p521_sha512_hash(msg, lens[k], out);
+            CHECK(memcmp(out, exp, sizeof(exp)) == 0);
+            /* Byte-by-byte streaming must match one-shot */
+            p521_sha512_init(&s);
+            for (size_t j = 0; j < lens[k]; ++j) {
+                p521_sha512_update(&s, msg + j, 1U);
+            }
+            p521_sha512_final(&s, out);
+            CHECK(memcmp(out, exp, sizeof(exp)) == 0);
+        }
+    }
+
+    /* 128-bit length counter carry (total_lo -> total_hi) and upper length-word encoding */
+    {
+        /* Case 1: total_lo wraps past 2^64 (UINT64_MAX - 3 + 8 -> total_hi = 1, total_lo = 4) */
+        p521_sha512_init(&s);
+        s.total_lo = UINT64_MAX - 3ULL;
+        s.total_hi = 0ULL;
+        p521_sha512_update(&s, (const uint8_t *)"abcdefgh", 8U);
+        CHECK(s.total_lo == 4ULL && s.total_hi == 1ULL);
+        p521_sha512_final(&s, out);
+        hex_to_bytes(exp, sizeof(exp),
+            "664af5d26951e394e1e2c43361151e2d39a519f5c3d553de5b7a5ca8e77c2468"
+            "10e6697a1953546c4157cfefaadbd4d929ab0d32551f08d41d99b1fa953ada5a");
+        CHECK(memcmp(out, exp, sizeof(exp)) == 0);
+        CHECK(all_zero(&s, sizeof(s)));
+
+        /* Case 2: bit-shift carry (total_lo >> 61) into bits_hi with total_hi == 0 */
+        p521_sha512_init(&s);
+        s.total_lo = (1ULL << 61) - 1ULL;
+        s.total_hi = 0ULL;
+        p521_sha512_update(&s, (const uint8_t *)"xy", 2U);
+        CHECK(s.total_lo == (1ULL << 61) + 1ULL && s.total_hi == 0ULL);
+        p521_sha512_final(&s, out);
+        hex_to_bytes(exp, sizeof(exp),
+            "b6d40af0bad2c6f46b915380a28e39aef15f67e5d12900755a236730b5b81bc5"
+            "c8d4b3996aa129ebef67a62752f63a9ce18848f0d507bd88b3f011a9480e91bc");
+        CHECK(memcmp(out, exp, sizeof(exp)) == 0);
+    }
+
+    /* Counter-mode p521_sha512_expand: multi-block vector, truncation, and bounds checks */
+    {
+        uint8_t seed[32], got160[160], exp160[160], got32[32], got65[65];
+        for (size_t i = 0; i < sizeof(seed); ++i) seed[i] = (uint8_t)i;
+        hex_to_bytes(exp160, sizeof(exp160),
+            "f8f3c1709cfa326b31201057085c58616c26fac870095cbcf949cfa213722add"
+            "7c9b6e8203b1665435f587b4bf31b7452e20cc2facc7f04ba62579b64f22ba2d"
+            "a95de8248fa9711542ee3eb06d0bfce73bb908fdc3889a03470aef118d1b0966"
+            "9baecfba50624935d2affb0a50fc1a963b2db77db214e1f17d32cb7203ceb1e5"
+            "b40fb75dad8c7c60631ceb2138cbd6342841b62f9cfc9c6bcdae590f1735dcf2");
+        CHECK(p521_sha512_expand(seed, sizeof(seed), got160, 0U) == P521_OK);
+        CHECK(p521_sha512_expand(seed, sizeof(seed), got160, sizeof(got160)) == P521_OK);
+        CHECK(memcmp(got160, exp160, sizeof(exp160)) == 0);
+        CHECK(p521_sha512_expand(seed, sizeof(seed), got32, sizeof(got32)) == P521_OK);
+        CHECK(memcmp(got32, exp160, sizeof(got32)) == 0);
+        CHECK(p521_sha512_expand(seed, sizeof(seed), got65, sizeof(got65)) == P521_OK);
+        CHECK(memcmp(got65, exp160, sizeof(got65)) == 0);
+        CHECK(p521_sha512_expand(NULL, 1U, got32, sizeof(got32)) == P521_ERR_INVALID_ARG);
+        CHECK(p521_sha512_expand(seed, sizeof(seed), NULL, 1U) == P521_ERR_INVALID_ARG);
+#if SIZE_MAX > UINT32_MAX
+        CHECK(p521_sha512_expand(seed, sizeof(seed), got32,
+                                 ((size_t)UINT32_MAX + 1U) * P521_HASH_SIZE + 1U) == P521_ERR_INVALID_ARG);
+#endif
+    }
 }
 
 static void verify_tagged_hash_against_raw_sha512(const char *tag) {
@@ -1078,7 +1162,45 @@ static void test_schnorr(p521_ctx_t *ctx) {
         CHECK(memcmp(sh_got, sh_sig, P521_SIG_SIZE) == 0);
         CHECK(p521_schnorr_verify(ctx, sh_sig, NULL, 0, sh_pk) == P521_OK);
 
+        /* Vector 2: secret key = 1, 200-byte multi-block message */
+        uint8_t sh_msg200[200];
+        hex_to_bytes(sh_msg200, sizeof(sh_msg200),
+            "1144eaee067d5082c955c1f5e090f7decd02b2765020fdc19545561e442d5cf8"
+            "d2ec2850284951155047235e853023401ef0fc8db7cd2442d63214c4b3faa879"
+            "fea7ea085babfae9de65b88f093e76e898822fa3e905521730fb6741fd95d483"
+            "4b38cadb59c692627eb1a79a6a820a001753719452ac15752cc79052b777fbaa"
+            "756dc44ae9e236c3b22ba634e9b3e0203299f20bcdb7e5ff221d9ec97395cfe4"
+            "aa48a1eb4742513afd07a6a5b965f820ab0549cd6863561762adfb65225c2339"
+            "023ed03b53417ef1");
+        hex_to_bytes(sh_sig, sizeof(sh_sig),
+            "0018ad3a7d5d182ea40d070a7948a926ad1c23a98068a34a179f9f6dfebe9a55f70e"
+            "f64504783dbf90080c100e56c33bdc6ea4375de56f1e2afa4872290a9b4eb5090166"
+            "59a8caa5d1b4519a1efcbd903e323ca539bcca8681c75062761b18a1971148741351"
+            "a53ac265d11c70693fa336f008075e57ddfb61ec59e629d6e0d6d2f56119");
+        CHECK(p521_schnorr_sign(ctx, sh_got, sh_msg200, sizeof(sh_msg200), sh_sk, zero_aux) == P521_OK);
+        CHECK(memcmp(sh_got, sh_sig, P521_SIG_SIZE) == 0);
+        CHECK(p521_schnorr_verify(ctx, sh_sig, sh_msg200, sizeof(sh_msg200), sh_pk) == P521_OK);
+
+        /* Vector 3: secret key = 2, 32-byte message */
+        sh_sk[P521_SCALAR_SIZE - 1] = 2;
+        hex_to_bytes(sh_pk, sizeof(sh_pk),
+            "00433c219024277e7e682fcb288148c282747403279b1ccc06352c6e5505d769be97"
+            "b3b204da6ef55507aa104a3a35c5af41cf2fa364d60fd967f43e3933ba6d783d");
+        hex_to_bytes(sh_msg, sizeof(sh_msg),
+            "2433e3676fc642ea0744f71a8a27975cbcbb79d3348e703d393c9c27029a5bef");
+        hex_to_bytes(sh_sig, sizeof(sh_sig),
+            "018c6988889157e81aa400d5e563c77514471edf927e478452f0bcd32bd240597576"
+            "bbbb2acdc297243b08d6aeb89a5a0b7fcf2e7f106cb629fed8f290239095e7740105"
+            "b40c6519d97f875d50490463c45bdedf40d1565b9c3114dfdb78a5c00748dc8c7003"
+            "8bd564af78d4f05cc3ed4fe5dd88adf894b67f1f296222b6473538f0042f");
+        CHECK(p521_schnorr_sign(ctx, sh_got, sh_msg, sizeof(sh_msg), sh_sk, zero_aux) == P521_OK);
+        CHECK(memcmp(sh_got, sh_sig, P521_SIG_SIZE) == 0);
+        CHECK(p521_schnorr_verify(ctx, sh_sig, sh_msg, sizeof(sh_msg), sh_pk) == P521_OK);
+
         /* Vector 4: secret key = n - 1 (odd-y negation), 32-byte message */
+        hex_to_bytes(sh_pk, sizeof(sh_pk),
+            "00c6858e06b70404e9cd9e3ecb662395b4429c648139053fb521f828af606b4d3dba"
+            "a14b5e77efe75928fe1dc127a2ffa8de3348b3c1856a429bf97e7e31c2e5bd66");
         hex_to_bytes(sh_sk, sizeof(sh_sk),
             "01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa"
             "51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386408");
@@ -1089,6 +1211,24 @@ static void test_schnorr(p521_ctx_t *ctx) {
             "4fa784e9464a475cdd7b47881a876b08c2afa74a093be7d206731276eec066b90048"
             "321b7971dab9403f6010d903350477d1fb439d5394f386cc8c9c0700ffad8912dddb"
             "52c11f77e70bf974cc2b23254f7e46ab63b8c1a46433429b01341faeb6f6");
+        CHECK(p521_schnorr_sign(ctx, sh_got, sh_msg, sizeof(sh_msg), sh_sk, zero_aux) == P521_OK);
+        CHECK(memcmp(sh_got, sh_sig, P521_SIG_SIZE) == 0);
+        CHECK(p521_schnorr_verify(ctx, sh_sig, sh_msg, sizeof(sh_msg), sh_pk) == P521_OK);
+
+        /* Vector 5: secret key = n - 2 (odd-y negation), 32-byte message */
+        hex_to_bytes(sh_pk, sizeof(sh_pk),
+            "00433c219024277e7e682fcb288148c282747403279b1ccc06352c6e5505d769be97"
+            "b3b204da6ef55507aa104a3a35c5af41cf2fa364d60fd967f43e3933ba6d783d");
+        hex_to_bytes(sh_sk, sizeof(sh_sk),
+            "01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa"
+            "51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386407");
+        hex_to_bytes(sh_msg, sizeof(sh_msg),
+            "e739135fe074065c0a39f20d0498ad08ce921bbc5a0aa8d92ebab0bf6e71537c");
+        hex_to_bytes(sh_sig, sizeof(sh_sig),
+            "01700939b9bee70fab8c21421e2077c3178ee4ffa39bf9d69b381e2bc0f55b7311e2"
+            "a96c01adcea4fadda447ccc1ed50e6f04acf63bef41e58ca89493ccde92c0e0c0151"
+            "5d971d2d6eabf69001159e7d91a6fe4f42edb26b937d7567e3f9726f8cb070ef437a"
+            "eb7b68ca4ae683ea85ca860da0900a58a1650f1c301b385b68927bc772c4");
         CHECK(p521_schnorr_sign(ctx, sh_got, sh_msg, sizeof(sh_msg), sh_sk, zero_aux) == P521_OK);
         CHECK(memcmp(sh_got, sh_sig, P521_SIG_SIZE) == 0);
         CHECK(p521_schnorr_verify(ctx, sh_sig, sh_msg, sizeof(sh_msg), sh_pk) == P521_OK);

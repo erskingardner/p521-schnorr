@@ -8,7 +8,7 @@ Guide for coding agents working in `p521-schnorr` — a C11 static library imple
 - `src/backend.h` — Internal crypto primitive interface. **All protocol modules must depend only on `backend.h`.**
 - `src/backend.c` — Zero-dependency pure C11 backend: OS CSPRNG (`arc4random_buf` / `getrandom` / `BCryptGenRandom` / optional `P521_CUSTOM_RNG`), explicit secret zeroization, branchless CT memcmp, constant-time 9-limb 58-bit field arithmetic ($p = 2^{521} - 1$), RCB/Jacobian/XYZZ/Co-Z point operations, signed 5-bit affine comb, Antipa Half-GCD verification, Lehmer Jacobi pubkey validation, and Co-Z Strauss / XYZZ Pippenger MSM.
 - `src/scalar.c` — Constant-time 9-limb scalar arithmetic modulo $n$ (supports a portable 32-bit fallback via `-DP521_FORCE_PORTABLE_SCALAR`).
-- `src/hash.c` — Pure C11 FIPS 180-4 SHA-512, precomputed 128-byte midstates for all 15 `"P521Schnorr/..."` domain tags, 512-bit SHRINCSnet challenges, counter-mode 1024-bit wide hash-to-scalar reduction, and counter-mode batch-randomizer expansion.
+- `src/hash.c` — Pure C11 FIPS 180-4 SHA-512, precomputed 128-byte midstates for all 15 `"P521Schnorr/..."` domain tags, 512-bit SHRINCSnet challenges, domain-prefixed (`0x00`/`0x01`) 1024-bit wide hash-to-scalar reduction, and counter-mode batch-randomizer expansion.
 - `src/schnorr.c` — BIP340-style x-only Schnorr signing, verification, keypairs, and batch verification.
 - `src/tweak.c` — Plain, x-only, and keypair tweaking.
 - `src/musig2.c` — BIP327-adapted MuSig2 key aggregation, one-shot nonces, partial signing/verification, and aggregation.

@@ -62,7 +62,7 @@ Next ==
 Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
 Once == \A i \in roster : attempts[i] \in 0..1
 Compatible == result # "incompatible"
-CheckedCompatible == (coordinator = 3 /\ checked = roster /\ {profile[i] : i \in roster} = {2, 3}) => Compatible
+CheckedCompatible == (coordinator = 3 /\ checked = roster /\ (\E p \in {1, 2} : {profile[i] : i \in roster} = {p, 3})) => Compatible
 NoWaste == ~Agree => \A i \in roster : state[i] = "idle"
 Progress == <>(IF Agree THEN result = "complete" ELSE result = "declined")
 =============================================================================

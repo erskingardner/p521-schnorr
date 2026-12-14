@@ -93,6 +93,14 @@ jobs:
           CC: gcc
           CFLAGS: -Werror
         run: python3 -B verification/check_release.py
+      - name: Verify P521_CUSTOM_RNG compiles cleanly
+        if: matrix.name == 'gcc-release'
+        env:
+          CC: gcc
+          CFLAGS: -Werror -DP521_CUSTOM_RNG
+        run: |
+          cmake -S . -B build-custom-rng -DCMAKE_BUILD_TYPE=Release -DP521_BUILD_TESTS=OFF
+          cmake --build build-custom-rng -j
       - name: Test
         env:
           ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1:halt_on_error=1
@@ -141,3 +149,19 @@ jobs:
         run: ctest --test-dir build --output-on-failure
       - name: Check installed ABI and FROST interoperability
         run: python3 -B verification/check_release.py
+
+  windows:
+    name: Windows (MSVC Release)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure & build
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --config Release --parallel
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure
+      - name: Verify P521_CUSTOM_RNG compiles on Windows
+        run: |
+          cmake -S . -B build-custom-rng -DCMAKE_BUILD_TYPE=Release -DP521_BUILD_TESTS=OFF -DCMAKE_C_FLAGS="/DP521_CUSTOM_RNG"
+          cmake --build build-custom-rng --config Release --parallel

@@ -384,6 +384,29 @@ if __name__ == "__main__":
     assert not schnorr_verify(sig1[:66] + b"\x00" + sig1[66:], msg1, pk1_comp[1:])
     assert not schnorr_verify(sig1, msg1, b"\x00" + pk1_comp[1:])
 
+    # Independent cross-check against published SHRINCSnet vectors (bitcoin-dev)
+    shrincsnet_vectors = [
+        (1, bytes.fromhex("8b88b43905a9709b2866ba9d1360f5455357966d7b37bfe25d40d5b6b52f1454"),
+         "01c69a48c43c52bfddb33b32cb5a87b507de5b33f8c8c6af72f3feb0794464979e63241c9e82c8f1fb99e21121ba66d5868a812e8df5cb0001224d0ae118d25442f000efdbdd3d58d2d3b488254bddb7e448c2f2e63ef44e4abc039728315a3332b3ca710d5e7486a8f367d04a2eb52605d93abd3a07316c5c66dabd1c9ac70cdee22762"),
+        (1, b"",
+         "00acc7b18d8798ff1069d22a3756927795672695db0b83cee6d96c82c6ebc717097a6bb531069d3ec158470e986a97c324fe94395d231943d40445ce50b92f4576ab0062ac57490374fc357fd8009d36430bd0602f35d53bba69d5f3064233ece250aea755c1fb792a5083130679d4cac95827c05982bf802a2f150c9bd64f2b9c87f975"),
+        (1, bytes.fromhex(
+            "1144eaee067d5082c955c1f5e090f7decd02b2765020fdc19545561e442d5cf8"
+            "d2ec2850284951155047235e853023401ef0fc8db7cd2442d63214c4b3faa879"
+            "fea7ea085babfae9de65b88f093e76e898822fa3e905521730fb6741fd95d483"
+            "4b38cadb59c692627eb1a79a6a820a001753719452ac15752cc79052b777fbaa"
+            "756dc44ae9e236c3b22ba634e9b3e0203299f20bcdb7e5ff221d9ec97395cfe4"
+            "aa48a1eb4742513afd07a6a5b965f820ab0549cd6863561762adfb65225c2339"
+            "023ed03b53417ef1"),
+         "0018ad3a7d5d182ea40d070a7948a926ad1c23a98068a34a179f9f6dfebe9a55f70ef64504783dbf90080c100e56c33bdc6ea4375de56f1e2afa4872290a9b4eb509016659a8caa5d1b4519a1efcbd903e323ca539bcca8681c75062761b18a1971148741351a53ac265d11c70693fa336f008075e57ddfb61ec59e629d6e0d6d2f56119"),
+        (N - 1, bytes.fromhex("06bec24cf4d2418e5322cf077f1485b837171baf9b7141ca23e990584b161ad4"),
+         "0196bfd1c8f2649fc18f9c1e300d33bcd96d67175b37e4f2b4305d27fb89a9cf03aa4fa784e9464a475cdd7b47881a876b08c2afa74a093be7d206731276eec066b90048321b7971dab9403f6010d903350477d1fb439d5394f386cc8c9c0700ffad8912dddb52c11f77e70bf974cc2b23254f7e46ab63b8c1a46433429b01341faeb6f6"),
+    ]
+    for sh_sk, sh_msg, sh_exp_hex in shrincsnet_vectors:
+        sh_sig = schnorr_sign(sh_sk, sh_msg, bytes(32))
+        assert sh_sig.hex() == sh_exp_hex
+        assert schnorr_verify(sh_sig, sh_msg, int_to_bytes66(point_mul(sh_sk, G)[0]))
+
     # Vector 2: BIP32 m/44'/0'/0'/0/0
     seed = bytes(range(32))
     m_sk, m_cc = bip32_master(seed)
