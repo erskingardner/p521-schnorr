@@ -151,12 +151,19 @@ p521_status_t p521_bip32_derive_xpub(p521_ctx_t *ctx,
     if (parent->depth == 255) return P521_ERR_INVALID_PATH;
 
     uint8_t I[P521_BIP32_DERIVE_OUT_SIZE];
-    uint8_t tweak_bytes[P521_SCALAR_SIZE];
     p521_bip32_xpub_t tmp_out;
     p521_tagged_ctx_t *h = NULL;
     p521_scalar_t tweak;
     memset(&tweak, 0, sizeof(tweak));
-    p521_status_t st = p521_pubkey_verify(ctx, parent->pubkey);
+    p521_point_t *P = p521_point_new(ctx);
+    p521_point_t *T = p521_point_new(ctx);
+    p521_point_t *Q = p521_point_new(ctx);
+    p521_status_t st = P521_ERR_ALLOC;
+
+    if (!P || !T || !Q) goto cleanup;
+
+    /* Decompress parent->pubkey once and reuse it for Q = P + tweak * G */
+    st = p521_point_from_compressed(ctx, P, parent->pubkey);
     if (st != P521_OK) goto cleanup;
 
     h = p521_tagged_new("P521/BIP32/child");
@@ -173,11 +180,17 @@ p521_status_t p521_bip32_derive_xpub(p521_ctx_t *ctx,
 
     st = p521_scalar_from_wide_bytes(ctx, &tweak, I, P521_WIDE_SCALAR_SIZE);
     if (st != P521_OK) goto cleanup;
-    st = p521_scalar_to_bytes(ctx, tweak_bytes, &tweak);
-    if (st != P521_OK) goto cleanup;
 
     memset(&tmp_out, 0, sizeof(tmp_out));
-    st = p521_pubkey_tweak_add(ctx, tmp_out.pubkey, parent->pubkey, tweak_bytes);
+    if ((st = p521_point_mul_gen(ctx, T, &tweak)) != P521_OK ||
+        (st = p521_point_add(ctx, Q, P, T)) != P521_OK) {
+        goto cleanup;
+    }
+    if (p521_point_is_infinity(ctx, Q)) {
+        st = P521_ERR_INVALID_POINT;
+        goto cleanup;
+    }
+    st = p521_point_to_compressed(ctx, tmp_out.pubkey, Q);
     if (st != P521_OK) goto cleanup;
 
     memcpy(tmp_out.chain_code, I + P521_WIDE_SCALAR_SIZE, P521_BIP32_CHAINCODE_SIZE);
@@ -192,8 +205,10 @@ p521_status_t p521_bip32_derive_xpub(p521_ctx_t *ctx,
 cleanup:
     p521_tagged_free(h);
     p521_scalar_clear(&tweak);
+    p521_point_free(P);
+    p521_point_free(T);
+    p521_point_free(Q);
     p521_backend_memzero(I, sizeof(I));
-    p521_backend_memzero(tweak_bytes, sizeof(tweak_bytes));
     return st;
 }
 

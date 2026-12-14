@@ -19,14 +19,30 @@ def check_constants():
         literal = re.search(rf"^def {name} : Nat := (0x[0-9A-F]+)$", model, re.M)
         if not literal or int(literal[1], 16) != value:
             raise ValueError(f"Lean {name} differs from reference")
-    for name, value, size in (("P521_N", ref.N, 9), ("P521_DELTA", 2**521 - ref.N, 5),
-                              ("P521_N_MINUS_2", ref.N - 2, 9)):
+    for name, value, size in (("P521_N", ref.N, 9), ("P521_DELTA", 2**521 - ref.N, 5)):
         definition = re.search(rf"\b{name}\[{size}\] = \{{([^}}]+)\}};", source)
         if not definition:
             raise ValueError(f"Cannot read {name}")
         words = [int(x.strip().removesuffix("ULL"), 16) for x in definition[1].split(",")]
         if len(words) != size or sum(v << (64 * i) for i, v in enumerate(words)) != value:
             raise ValueError(f"C {name} differs from reference")
+    sg = (ROOT / "src/safegcd_internal.h").read_text()
+    for name, value, size, shift in (
+        ("SG_P62", ref.P, 9, 62),
+        ("SG_N62", ref.N, 9, 62),
+        ("SG_DELTA62", 2**521 - ref.N, 5, 62),
+        ("SG_P64", ref.P, 9, 64),
+        ("SG_N64", ref.N, 9, 64),
+    ):
+        definition = re.search(rf"\b{name}\[{size}\] = \{{([^}}]+)\}};", sg)
+        if not definition:
+            raise ValueError(f"Cannot read {name}")
+        words = [int(re.sub(r"(?:ULL|LL)$", "", x.strip()), 0) for x in definition[1].split(",")]
+        if len(words) != size or sum(v << (shift * i) for i, v in enumerate(words)) != value:
+            raise ValueError(f"C {name} differs from reference")
+    n_inv62 = re.search(r"#define\s+SG_N_INV62\s+(0x[0-9A-Fa-f]+)ULL", sg)
+    if not n_inv62 or (int(n_inv62[1], 16) * ref.N) % (1 << 62) != 1:
+        raise ValueError("C SG_N_INV62 differs from reference")
 
 
 def run(executable):

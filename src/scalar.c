@@ -1,4 +1,6 @@
 #include "backend.h"
+#define P521_SAFEGCD_NEED_N
+#include "safegcd_internal.h"
 
 #include <string.h>
 
@@ -32,18 +34,6 @@ static const uint64_t P521_DELTA[5] = {
     0x8033FEB708F65A2FULL,
     0xAE79787C40D06994ULL,
     0x0000000000000005ULL
-};
-
-static const uint64_t P521_N_MINUS_2[9] = {
-    0xBB6FB71E91386407ULL,
-    0x3BB5C9B8899C47AEULL,
-    0x7FCC0148F709A5D0ULL,
-    0x51868783BF2F966BULL,
-    0xFFFFFFFFFFFFFFFAULL,
-    0xFFFFFFFFFFFFFFFFULL,
-    0xFFFFFFFFFFFFFFFFULL,
-    0xFFFFFFFFFFFFFFFFULL,
-    0x00000000000001FFULL
 };
 
 #if defined(__SIZEOF_INT128__) && !defined(P521_FORCE_PORTABLE_SCALAR)
@@ -471,50 +461,6 @@ static void scalar_mul_scratch(p521_scalar_t *r, const p521_scalar_t *a,
     scalar_reduce_18_scratch(r, prod, sc);
 }
 
-/* Constant-time 9-limb squaring mod n (45 limb muls instead of 81) */
-static void scalar_sqr_scratch(p521_scalar_t *r, const p521_scalar_t *a,
-                               scalar_reduce_scratch_t *sc) {
-    uint64_t *prod = sc->prod;
-    memset(prod, 0, sizeof(sc->prod));
-
-    /* Strict upper triangle: sum_{i < j} a[i] * a[j] * 2^(64*(i+j)) */
-    for (size_t i = 0; i < 8; ++i) {
-        uint64_t carry = 0;
-        for (size_t j = i + 1; j < 9; ++j) {
-            mul_add_carry(a->d[i], a->d[j], prod[i + j], carry, &prod[i + j], &carry);
-        }
-        prod[i + 9] = carry;
-    }
-
-    /* Double off-diagonal terms */
-    uint64_t bit = 0;
-    for (size_t k = 1; k < 17; ++k) {
-        uint64_t next_bit = prod[k] >> 63;
-        prod[k] = (prod[k] << 1) | bit;
-        bit = next_bit;
-    }
-    prod[17] = bit;
-
-    /* Add diagonal squares a[i]^2 at limbs 2*i and 2*i + 1 */
-    uint64_t carry = 0;
-    for (size_t i = 0; i < 9; ++i) {
-        uint64_t lo, hi;
-        mul_add_carry(a->d[i], a->d[i], prod[2 * i], carry, &lo, &hi);
-        prod[2 * i] = lo;
-        carry = add64_carry(prod[2 * i + 1], hi, 0, &prod[2 * i + 1]);
-    }
-
-    scalar_reduce_18_scratch(r, prod, sc);
-}
-
-static void scalar_sqr_n_scratch(p521_scalar_t *r, const p521_scalar_t *a,
-                                 size_t n, scalar_reduce_scratch_t *sc) {
-    *r = *a;
-    for (size_t i = 0; i < n; ++i) {
-        scalar_sqr_scratch(r, r, sc);
-    }
-}
-
 p521_status_t p521_scalar_mul(p521_ctx_t *ctx, p521_scalar_t *r,
                               const p521_scalar_t *a, const p521_scalar_t *b) {
     if (!ctx || !r || !a || !b) return P521_ERR_INVALID_ARG;
@@ -525,71 +471,43 @@ p521_status_t p521_scalar_mul(p521_ctx_t *ctx, p521_scalar_t *r,
 }
 
 /*
- * Constant-time Fermat inversion a^(n - 2) mod n.
- * The exponent P521_N_MINUS_2 is a public compile-time constant:
- *   - Top 262 bits (bits 520..259) are all 1s -> addition chain (10 muls).
- *   - Bits 258..256 are 0b010 (2).
- *   - Bottom 256 bits (bits 255..0) use 4-bit windows indexed by the constant nibbles.
- * Control flow and memory accesses depend ONLY on the public constant n - 2,
- * never on the secret input scalar a.
+ * Constant-time modular inversion a^(-1) mod n via Bernstein-Yang safegcd
+ * (25 fixed 62-divstep batches = 1550 divsteps > floor((49*521 + 57)/17) = 1505).
  */
 p521_status_t p521_scalar_inv(p521_ctx_t *ctx, p521_scalar_t *r,
                               const p521_scalar_t *a) {
     if (!ctx || !r || !a) return P521_ERR_INVALID_ARG;
     if (p521_scalar_is_zero(a)) return P521_ERR_INVALID_SCALAR;
 
-    scalar_reduce_scratch_t sc;
-    p521_scalar_t tbl[16];
-    p521_scalar_from_u64(&tbl[0], 1);
-    tbl[1] = *a;
-    scalar_sqr_scratch(&tbl[2], &tbl[1], &sc);
-    scalar_mul_scratch(&tbl[3], &tbl[2], &tbl[1], &sc);
-    for (size_t i = 4; i < 16; ++i) {
-        if ((i & 1U) == 0U) {
-            scalar_sqr_scratch(&tbl[i], &tbl[i >> 1], &sc);
-        } else {
-            scalar_mul_scratch(&tbl[i], &tbl[i - 1U], &tbl[1], &sc);
-        }
+    sg_s62_t x;
+    x.v[0] = (int64_t)(a->d[0] & SG_M62);
+    x.v[1] = (int64_t)(((a->d[0] >> 62) | (a->d[1] <<  2)) & SG_M62);
+    x.v[2] = (int64_t)(((a->d[1] >> 60) | (a->d[2] <<  4)) & SG_M62);
+    x.v[3] = (int64_t)(((a->d[2] >> 58) | (a->d[3] <<  6)) & SG_M62);
+    x.v[4] = (int64_t)(((a->d[3] >> 56) | (a->d[4] <<  8)) & SG_M62);
+    x.v[5] = (int64_t)(((a->d[4] >> 54) | (a->d[5] << 10)) & SG_M62);
+    x.v[6] = (int64_t)(((a->d[5] >> 52) | (a->d[6] << 12)) & SG_M62);
+    x.v[7] = (int64_t)(((a->d[6] >> 50) | (a->d[7] << 14)) & SG_M62);
+    x.v[8] = (int64_t)((a->d[7] >> 48) | (a->d[8] << 16));
+
+    sg_inv_n_ct(&x);
+
+    uint64_t v[9];
+    for (size_t i = 0; i < 9U; ++i) {
+        v[i] = (uint64_t)x.v[i];
     }
+    r->d[0] =  v[0]        | (v[1] << 62);
+    r->d[1] = (v[1] >>  2) | (v[2] << 60);
+    r->d[2] = (v[2] >>  4) | (v[3] << 58);
+    r->d[3] = (v[3] >>  6) | (v[4] << 56);
+    r->d[4] = (v[4] >>  8) | (v[5] << 54);
+    r->d[5] = (v[5] >> 10) | (v[6] << 52);
+    r->d[6] = (v[6] >> 12) | (v[7] << 50);
+    r->d[7] = (v[7] >> 14) | (v[8] << 48);
+    r->d[8] = (v[8] >> 16);
 
-    /* Addition chain for a^(2^262 - 1): x2 = tbl[3], x4 = tbl[15] */
-    p521_scalar_t x8, x16, x32, x64, x128, x256, acc, tmp;
-    scalar_sqr_n_scratch(&tmp, &tbl[15], 4, &sc);   scalar_mul_scratch(&x8, &tmp, &tbl[15], &sc);
-    scalar_sqr_n_scratch(&tmp, &x8, 8, &sc);        scalar_mul_scratch(&x16, &tmp, &x8, &sc);
-    scalar_sqr_n_scratch(&tmp, &x16, 16, &sc);      scalar_mul_scratch(&x32, &tmp, &x16, &sc);
-    scalar_sqr_n_scratch(&tmp, &x32, 32, &sc);      scalar_mul_scratch(&x64, &tmp, &x32, &sc);
-    scalar_sqr_n_scratch(&tmp, &x64, 64, &sc);      scalar_mul_scratch(&x128, &tmp, &x64, &sc);
-    scalar_sqr_n_scratch(&tmp, &x128, 128, &sc);    scalar_mul_scratch(&x256, &tmp, &x128, &sc);
-    scalar_sqr_n_scratch(&tmp, &x256, 4, &sc);      scalar_mul_scratch(&acc, &tmp, &tbl[15], &sc);
-    scalar_sqr_n_scratch(&tmp, &acc, 2, &sc);       scalar_mul_scratch(&acc, &tmp, &tbl[3], &sc);
-
-    /* Bits 258..256 of (n - 2) = 0b010 (2) */
-    scalar_sqr_n_scratch(&acc, &acc, 3, &sc);
-    scalar_mul_scratch(&acc, &acc, &tbl[2], &sc);
-
-    /* Remaining 256 bits (limbs 3..0): 64 4-bit windows */
-    for (int w = 63; w >= 0; --w) {
-        scalar_sqr_n_scratch(&acc, &acc, 4, &sc);
-        int bit_pos = w * 4;
-        size_t limb_idx = (size_t)(bit_pos / 64);
-        unsigned int shift = (unsigned int)(bit_pos % 64);
-        uint64_t nib = (P521_N_MINUS_2[limb_idx] >> shift) & 0xFULL;
-        if (nib != 0ULL) {
-            scalar_mul_scratch(&acc, &acc, &tbl[nib], &sc);
-        }
-    }
-
-    *r = acc;
-    p521_backend_memzero(&sc, sizeof(sc));
-    p521_backend_memzero(tbl, sizeof(tbl));
-    p521_scalar_clear(&x8);
-    p521_scalar_clear(&x16);
-    p521_scalar_clear(&x32);
-    p521_scalar_clear(&x64);
-    p521_scalar_clear(&x128);
-    p521_scalar_clear(&x256);
-    p521_scalar_clear(&acc);
-    p521_scalar_clear(&tmp);
+    p521_backend_memzero(&x, sizeof(x));
+    p521_backend_memzero(v, sizeof(v));
     return P521_OK;
 }
 
