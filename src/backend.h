@@ -99,6 +99,14 @@ p521_status_t  p521_point_to_xonly(p521_ctx_t *ctx, uint8_t x_out[P521_XONLY_PUB
 /** Return 1 if y(p) is odd, 0 if even, -1 on error/infinity. */
 int            p521_point_has_odd_y(p521_ctx_t *ctx, const p521_point_t *p);
 
+/**
+ * Verify that public point p is non-infinity, has x(p) == expected_x, and has even y(p).
+ * Checks X == expected_x * Z projectively before inverting Z, rejecting mismatches without inversion.
+ * NOTE: Variable-time; use ONLY on public verification outputs.
+ */
+int            p521_point_verify_xonly_even(p521_ctx_t *ctx, const p521_point_t *p,
+                                            const uint8_t expected_x[P521_XONLY_PUBKEY_SIZE]);
+
 /** Verify that a 66-byte big-endian field element is canonical (< p). */
 int            p521_fe_is_canonical(p521_ctx_t *ctx, const uint8_t x[P521_XONLY_PUBKEY_SIZE]);
 
@@ -106,7 +114,7 @@ p521_status_t  p521_point_add(p521_ctx_t *ctx, p521_point_t *r,
                               const p521_point_t *a, const p521_point_t *b);
 p521_status_t  p521_point_neg(p521_ctx_t *ctx, p521_point_t *r, const p521_point_t *a);
 
-/** Compute r = k * G in constant time (complete RCB projective 4-comb). */
+/** Compute r = k * G in constant time (complete RCB mixed-affine signed 5-bit comb). */
 p521_status_t  p521_point_mul_gen(p521_ctx_t *ctx, p521_point_t *r, const p521_scalar_t *k);
 
 /** Compute r = k * P in constant time (complete RCB projective 4-bit window). */
@@ -115,7 +123,8 @@ p521_status_t  p521_point_mul(p521_ctx_t *ctx, p521_point_t *r,
 
 /**
  * Compute r = g_scalar * G + p_scalar * P (either scalar may be NULL).
- * NOTE: Variable-time when p_scalar != NULL; use ONLY on public verification/aggregation inputs.
+ * NOTE: Always variable-time (for both g_scalar and p_scalar); use ONLY on
+ * public verification/aggregation inputs. Use p521_point_mul_gen for secrets.
  */
 p521_status_t  p521_point_mul_add(p521_ctx_t *ctx, p521_point_t *r,
                                   const p521_scalar_t *g_scalar,

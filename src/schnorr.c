@@ -392,19 +392,7 @@ p521_status_t p521_schnorr_verify(p521_ctx_t *ctx,
         goto cleanup;
     }
 
-    if (p521_point_is_infinity(ctx, R)) {
-        st = P521_ERR_VERIFY_FAILED;
-        goto cleanup;
-    }
-
-    uint8_t calc_rx[P521_XONLY_PUBKEY_SIZE];
-    int r_odd = 0;
-    if (p521_point_to_xonly(ctx, calc_rx, &r_odd, R) != P521_OK) {
-        st = P521_ERR_VERIFY_FAILED;
-        goto cleanup;
-    }
-
-    if (!r_odd && p521_backend_ct_memcmp(calc_rx, r_bytes, P521_XONLY_PUBKEY_SIZE) == 0) {
+    if (p521_point_verify_xonly_even(ctx, R, r_bytes)) {
         st = P521_OK;
     } else {
         st = P521_ERR_VERIFY_FAILED;

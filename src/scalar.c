@@ -123,14 +123,19 @@ static inline uint64_t ct_nonzero_mask(uint64_t v) {
     return ct_value_barrier(0ULL - nz);
 }
 
-/* Return all-ones mask if a == b, else 0 */
-static inline uint64_t ct_eq_mask(uint64_t a, uint64_t b) {
-    return ~ct_nonzero_mask(a ^ b);
-}
+typedef struct {
+    uint64_t prod[18];
+    uint64_t p1[14];
+    uint64_t p2[10];
+    uint64_t p3[9];
+    uint64_t h0[10];
+    uint64_t h1[6];
+    uint64_t h2[2];
+    uint64_t t[9];
+} scalar_reduce_scratch_t;
 
 /* Given s in [0, 2n - 1], reduce to [0, n - 1] via single branchless subtraction */
-static void scalar_cond_sub_n(uint64_t out[9], const uint64_t s[9]) {
-    uint64_t t[9];
+static void scalar_cond_sub_n_raw(uint64_t out[9], const uint64_t s[9], uint64_t t[9]) {
     uint64_t borrow = 0;
     for (size_t i = 0; i < 9; ++i) {
         borrow = sub64_borrow(s[i], P521_N[i], borrow, &t[i]);
@@ -140,17 +145,24 @@ static void scalar_cond_sub_n(uint64_t out[9], const uint64_t s[9]) {
     for (size_t i = 0; i < 9; ++i) {
         out[i] = (s[i] & keep_s) | (t[i] & ~keep_s);
     }
+}
+
+static void scalar_cond_sub_n(uint64_t out[9], const uint64_t s[9]) {
+    uint64_t t[9];
+    scalar_cond_sub_n_raw(out, s, t);
     p521_backend_memzero(t, sizeof(t));
 }
 
 /*
  * Constant-time reduction of an 18-limb (1152-bit) unsigned integer mod n
  * via 4 Solinas folds using 2^521 == DELTA (mod n), DELTA < 2^259.
+ * Uses caller-provided scratch so loops (like scalar_inv) cleanse once on exit.
  */
-static void scalar_reduce_18(p521_scalar_t *out, const uint64_t w[18]) {
+static void scalar_reduce_18_scratch(p521_scalar_t *out, const uint64_t w[18],
+                                     scalar_reduce_scratch_t *sc) {
     /* Fold 1: W < 2^1152 -> L0 (< 2^521, 9 limbs) + H0 (< 2^631, 10 limbs) * DELTA -> P1 (< 2^891, 14 limbs) */
-    uint64_t p1[14];
-    uint64_t h0[10];
+    uint64_t *p1 = sc->p1;
+    uint64_t *h0 = sc->h0;
     for (size_t i = 0; i < 8; ++i) p1[i] = w[i];
     p1[8] = w[8] & 0x1FFULL;
     for (size_t i = 9; i < 14; ++i) p1[i] = 0;
@@ -171,8 +183,8 @@ static void scalar_reduce_18(p521_scalar_t *out, const uint64_t w[18]) {
     }
 
     /* Fold 2: P1 < 2^891 -> L1 (< 2^521) + H1 (< 2^370, 6 limbs) * DELTA -> P2 (< 2^630, 10 limbs) */
-    uint64_t p2[10];
-    uint64_t h1[6];
+    uint64_t *p2 = sc->p2;
+    uint64_t *h1 = sc->h1;
     for (size_t i = 0; i < 8; ++i) p2[i] = p1[i];
     p2[8] = p1[8] & 0x1FFULL;
     p2[9] = 0;
@@ -193,8 +205,8 @@ static void scalar_reduce_18(p521_scalar_t *out, const uint64_t w[18]) {
     }
 
     /* Fold 3: P2 < 2^630 -> L2 (< 2^521) + H2 (< 2^109, 2 limbs) * DELTA -> P3 (< 2^522, 9 limbs) */
-    uint64_t p3[9];
-    uint64_t h2[2];
+    uint64_t *p3 = sc->p3;
+    uint64_t *h2 = sc->h2;
     for (size_t i = 0; i < 8; ++i) p3[i] = p2[i];
     p3[8] = p2[8] & 0x1FFULL;
 
@@ -222,14 +234,13 @@ static void scalar_reduce_18(p521_scalar_t *out, const uint64_t w[18]) {
         carry = add64_carry(p3[j], 0, carry, &p3[j]);
     }
 
-    scalar_cond_sub_n(out->d, p3);
+    scalar_cond_sub_n_raw(out->d, p3, sc->t);
+}
 
-    p521_backend_memzero(p1, sizeof(p1));
-    p521_backend_memzero(p2, sizeof(p2));
-    p521_backend_memzero(p3, sizeof(p3));
-    p521_backend_memzero(h0, sizeof(h0));
-    p521_backend_memzero(h1, sizeof(h1));
-    p521_backend_memzero(h2, sizeof(h2));
+static void scalar_reduce_18(p521_scalar_t *out, const uint64_t w[18]) {
+    scalar_reduce_scratch_t sc;
+    scalar_reduce_18_scratch(out, w, &sc);
+    p521_backend_memzero(&sc, sizeof(sc));
 }
 
 void p521_scalar_clear(p521_scalar_t *s) {
@@ -313,6 +324,21 @@ p521_status_t p521_scalar_from_wide_bytes(p521_ctx_t *ctx, p521_scalar_t *out,
                                           const uint8_t *in, size_t in_len) {
     if (!ctx || !out || (!in && in_len > 0)) {
         return P521_ERR_INVALID_ARG;
+    }
+
+    /* Fast path: any <= 64-byte (512-bit) unsigned integer is strictly < 2^512 < n */
+    if (in_len <= 64) {
+        uint8_t pad[64];
+        memset(pad, 0, sizeof(pad));
+        if (in_len > 0) {
+            memcpy(pad + (sizeof(pad) - in_len), in, in_len);
+        }
+        for (size_t i = 0; i < 8; ++i) {
+            out->d[i] = load_be64(pad + (sizeof(pad) - 8 * (i + 1)));
+        }
+        out->d[8] = 0ULL;
+        p521_backend_memzero(pad, sizeof(pad));
+        return P521_OK;
     }
 
     if (in_len <= 144) {
@@ -429,11 +455,10 @@ p521_status_t p521_scalar_neg(p521_ctx_t *ctx, p521_scalar_t *r,
     return P521_OK;
 }
 
-p521_status_t p521_scalar_mul(p521_ctx_t *ctx, p521_scalar_t *r,
-                              const p521_scalar_t *a, const p521_scalar_t *b) {
-    if (!ctx || !r || !a || !b) return P521_ERR_INVALID_ARG;
-    uint64_t prod[18];
-    memset(prod, 0, sizeof(prod));
+static void scalar_mul_scratch(p521_scalar_t *r, const p521_scalar_t *a,
+                               const p521_scalar_t *b, scalar_reduce_scratch_t *sc) {
+    uint64_t *prod = sc->prod;
+    memset(prod, 0, sizeof(sc->prod));
 
     for (size_t i = 0; i < 9; ++i) {
         uint64_t carry = 0;
@@ -443,55 +468,128 @@ p521_status_t p521_scalar_mul(p521_ctx_t *ctx, p521_scalar_t *r,
         prod[i + 9] = carry;
     }
 
-    scalar_reduce_18(r, prod);
-    p521_backend_memzero(prod, sizeof(prod));
+    scalar_reduce_18_scratch(r, prod, sc);
+}
+
+/* Constant-time 9-limb squaring mod n (45 limb muls instead of 81) */
+static void scalar_sqr_scratch(p521_scalar_t *r, const p521_scalar_t *a,
+                               scalar_reduce_scratch_t *sc) {
+    uint64_t *prod = sc->prod;
+    memset(prod, 0, sizeof(sc->prod));
+
+    /* Strict upper triangle: sum_{i < j} a[i] * a[j] * 2^(64*(i+j)) */
+    for (size_t i = 0; i < 8; ++i) {
+        uint64_t carry = 0;
+        for (size_t j = i + 1; j < 9; ++j) {
+            mul_add_carry(a->d[i], a->d[j], prod[i + j], carry, &prod[i + j], &carry);
+        }
+        prod[i + 9] = carry;
+    }
+
+    /* Double off-diagonal terms */
+    uint64_t bit = 0;
+    for (size_t k = 1; k < 17; ++k) {
+        uint64_t next_bit = prod[k] >> 63;
+        prod[k] = (prod[k] << 1) | bit;
+        bit = next_bit;
+    }
+    prod[17] = bit;
+
+    /* Add diagonal squares a[i]^2 at limbs 2*i and 2*i + 1 */
+    uint64_t carry = 0;
+    for (size_t i = 0; i < 9; ++i) {
+        uint64_t lo, hi;
+        mul_add_carry(a->d[i], a->d[i], prod[2 * i], carry, &lo, &hi);
+        prod[2 * i] = lo;
+        carry = add64_carry(prod[2 * i + 1], hi, 0, &prod[2 * i + 1]);
+    }
+
+    scalar_reduce_18_scratch(r, prod, sc);
+}
+
+static void scalar_sqr_n_scratch(p521_scalar_t *r, const p521_scalar_t *a,
+                                 size_t n, scalar_reduce_scratch_t *sc) {
+    *r = *a;
+    for (size_t i = 0; i < n; ++i) {
+        scalar_sqr_scratch(r, r, sc);
+    }
+}
+
+p521_status_t p521_scalar_mul(p521_ctx_t *ctx, p521_scalar_t *r,
+                              const p521_scalar_t *a, const p521_scalar_t *b) {
+    if (!ctx || !r || !a || !b) return P521_ERR_INVALID_ARG;
+    scalar_reduce_scratch_t sc;
+    scalar_mul_scratch(r, a, b, &sc);
+    p521_backend_memzero(&sc, sizeof(sc));
     return P521_OK;
 }
 
-/* Constant-time 4-bit windowed Fermat inversion: a^(n - 2) mod n */
+/*
+ * Constant-time Fermat inversion a^(n - 2) mod n.
+ * The exponent P521_N_MINUS_2 is a public compile-time constant:
+ *   - Top 262 bits (bits 520..259) are all 1s -> addition chain (10 muls).
+ *   - Bits 258..256 are 0b010 (2).
+ *   - Bottom 256 bits (bits 255..0) use 4-bit windows indexed by the constant nibbles.
+ * Control flow and memory accesses depend ONLY on the public constant n - 2,
+ * never on the secret input scalar a.
+ */
 p521_status_t p521_scalar_inv(p521_ctx_t *ctx, p521_scalar_t *r,
                               const p521_scalar_t *a) {
     if (!ctx || !r || !a) return P521_ERR_INVALID_ARG;
     if (p521_scalar_is_zero(a)) return P521_ERR_INVALID_SCALAR;
 
+    scalar_reduce_scratch_t sc;
     p521_scalar_t tbl[16];
     p521_scalar_from_u64(&tbl[0], 1);
     tbl[1] = *a;
-    for (size_t i = 2; i < 16; ++i) {
-        p521_scalar_mul(ctx, &tbl[i], &tbl[i - 1], a);
+    scalar_sqr_scratch(&tbl[2], &tbl[1], &sc);
+    scalar_mul_scratch(&tbl[3], &tbl[2], &tbl[1], &sc);
+    for (size_t i = 4; i < 16; ++i) {
+        if ((i & 1U) == 0U) {
+            scalar_sqr_scratch(&tbl[i], &tbl[i >> 1], &sc);
+        } else {
+            scalar_mul_scratch(&tbl[i], &tbl[i - 1U], &tbl[1], &sc);
+        }
     }
 
-    p521_scalar_t acc, sel;
-    p521_scalar_from_u64(&acc, 1);
+    /* Addition chain for a^(2^262 - 1): x2 = tbl[3], x4 = tbl[15] */
+    p521_scalar_t x8, x16, x32, x64, x128, x256, acc, tmp;
+    scalar_sqr_n_scratch(&tmp, &tbl[15], 4, &sc);   scalar_mul_scratch(&x8, &tmp, &tbl[15], &sc);
+    scalar_sqr_n_scratch(&tmp, &x8, 8, &sc);        scalar_mul_scratch(&x16, &tmp, &x8, &sc);
+    scalar_sqr_n_scratch(&tmp, &x16, 16, &sc);      scalar_mul_scratch(&x32, &tmp, &x16, &sc);
+    scalar_sqr_n_scratch(&tmp, &x32, 32, &sc);      scalar_mul_scratch(&x64, &tmp, &x32, &sc);
+    scalar_sqr_n_scratch(&tmp, &x64, 64, &sc);      scalar_mul_scratch(&x128, &tmp, &x64, &sc);
+    scalar_sqr_n_scratch(&tmp, &x128, 128, &sc);    scalar_mul_scratch(&x256, &tmp, &x128, &sc);
+    scalar_sqr_n_scratch(&tmp, &x256, 4, &sc);      scalar_mul_scratch(&acc, &tmp, &tbl[15], &sc);
+    scalar_sqr_n_scratch(&tmp, &acc, 2, &sc);       scalar_mul_scratch(&acc, &tmp, &tbl[3], &sc);
 
-    /* n - 2 has 521 bits -> 131 4-bit windows (top window at bit 520..523) */
-    for (int w = 130; w >= 0; --w) {
-        if (w != 130) {
-            p521_scalar_mul(ctx, &acc, &acc, &acc);
-            p521_scalar_mul(ctx, &acc, &acc, &acc);
-            p521_scalar_mul(ctx, &acc, &acc, &acc);
-            p521_scalar_mul(ctx, &acc, &acc, &acc);
-        }
+    /* Bits 258..256 of (n - 2) = 0b010 (2) */
+    scalar_sqr_n_scratch(&acc, &acc, 3, &sc);
+    scalar_mul_scratch(&acc, &acc, &tbl[2], &sc);
 
+    /* Remaining 256 bits (limbs 3..0): 64 4-bit windows */
+    for (int w = 63; w >= 0; --w) {
+        scalar_sqr_n_scratch(&acc, &acc, 4, &sc);
         int bit_pos = w * 4;
         size_t limb_idx = (size_t)(bit_pos / 64);
         unsigned int shift = (unsigned int)(bit_pos % 64);
         uint64_t nib = (P521_N_MINUS_2[limb_idx] >> shift) & 0xFULL;
-
-        memset(&sel, 0, sizeof(sel));
-        for (uint64_t j = 0; j < 16; ++j) {
-            uint64_t mask = ct_eq_mask(j, nib);
-            for (size_t k = 0; k < 9; ++k) {
-                sel.d[k] |= tbl[j].d[k] & mask;
-            }
+        if (nib != 0ULL) {
+            scalar_mul_scratch(&acc, &acc, &tbl[nib], &sc);
         }
-        p521_scalar_mul(ctx, &acc, &acc, &sel);
     }
 
     *r = acc;
+    p521_backend_memzero(&sc, sizeof(sc));
     p521_backend_memzero(tbl, sizeof(tbl));
+    p521_scalar_clear(&x8);
+    p521_scalar_clear(&x16);
+    p521_scalar_clear(&x32);
+    p521_scalar_clear(&x64);
+    p521_scalar_clear(&x128);
+    p521_scalar_clear(&x256);
     p521_scalar_clear(&acc);
-    p521_scalar_clear(&sel);
+    p521_scalar_clear(&tmp);
     return P521_OK;
 }
 

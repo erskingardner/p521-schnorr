@@ -167,9 +167,8 @@ p521_status_t p521_musig_keyagg_tweak(p521_ctx_t *ctx,
     if (st != P521_OK) goto cleanup;
 
     if (is_xonly) {
-        int odd = p521_point_has_odd_y(ctx, Q);
-        if (odd < 0) { st = P521_ERR_BACKEND; goto cleanup; }
-        if (odd) {
+        /* Q was just decompressed from keyagg->Q, so byte 0 directly gives y parity. */
+        if (keyagg->Q[0] == 0x03U) {
             if ((st = p521_point_neg(ctx, Q, Q)) != P521_OK ||
                 (st = p521_scalar_neg(ctx, &gacc, &gacc)) != P521_OK ||
                 (st = p521_scalar_neg(ctx, &tacc, &tacc)) != P521_OK) {
@@ -507,11 +506,11 @@ p521_status_t p521_musig_nonce_process(p521_ctx_t *ctx,
     p521_tagged_free(h);
     h = NULL;
 
-    /* R = R1 + b * R2; if R is infinity, R = G */
+    /* R = R1 + b * R2 (public transcript inputs); if R is infinity, R = G */
     if (p521_point_is_infinity(ctx, R2)) {
         st = p521_point_copy(R, R1);
     } else {
-        st = p521_point_mul(ctx, bR2, &b, R2);
+        st = p521_point_mul_add(ctx, bR2, NULL, &b, R2);
         if (st == P521_OK) st = p521_point_add(ctx, R, R1, bR2);
     }
     if (st != P521_OK) goto cleanup;
@@ -718,21 +717,20 @@ p521_status_t p521_musig_partial_sig_verify(p521_ctx_t *ctx,
     }
 
     p521_status_t st = P521_ERR_VERIFY_FAILED;
-    p521_scalar_t s, b, e, a, gacc, coef;
+    p521_scalar_t s, b, e, a, gacc, coef, one;
     memset(&s, 0, sizeof(s));
     memset(&b, 0, sizeof(b));
     memset(&e, 0, sizeof(e));
     memset(&a, 0, sizeof(a));
     memset(&gacc, 0, sizeof(gacc));
     memset(&coef, 0, sizeof(coef));
+    memset(&one, 0, sizeof(one));
     p521_point_t *R1  = p521_point_new(ctx);
     p521_point_t *R2  = p521_point_new(ctx);
-    p521_point_t *Ri  = p521_point_new(ctx);
     p521_point_t *Pi  = p521_point_new(ctx);
-    p521_point_t *lhs = p521_point_new(ctx);
-    p521_point_t *term = p521_point_new(ctx);
+    p521_point_t *chk = p521_point_new(ctx);
 
-    if (!R1 || !R2 || !Ri || !Pi || !lhs || !term) {
+    if (!R1 || !R2 || !Pi || !chk) {
         st = P521_ERR_ALLOC;
         goto cleanup;
     }
@@ -754,42 +752,43 @@ p521_status_t p521_musig_partial_sig_verify(p521_ctx_t *ctx,
         goto cleanup;
     }
 
-    /* Ri = R1 + b*R2; negate if session->r_negated */
-    if (p521_point_mul(ctx, term, &b, R2) != P521_OK ||
-        p521_point_add(ctx, Ri, R1, term) != P521_OK) {
-        st = P521_ERR_BACKEND;
-        goto cleanup;
-    }
-    if (session->r_negated && p521_point_neg(ctx, Ri, Ri) != P521_OK) {
-        st = P521_ERR_BACKEND;
-        goto cleanup;
-    }
-
     if (musig_keyagg_coef(ctx, &a, keyagg->keyagg_list_hash,
                           keyagg->pk2, keyagg->has_pk2, pubkey) != P521_OK) {
         st = P521_ERR_BACKEND;
         goto cleanup;
     }
 
-    /* coef = e * a * g * gacc mod n */
+    /* coef = -(e * a * g * gacc) mod n where g = -1 if y(Q) odd else +1 */
     if (p521_scalar_mul(ctx, &coef, &e, &a) != P521_OK ||
         p521_scalar_mul(ctx, &coef, &coef, &gacc) != P521_OK) {
         st = P521_ERR_BACKEND;
         goto cleanup;
     }
-    if (session->Q[0] == 0x03U && p521_scalar_neg(ctx, &coef, &coef) != P521_OK) {
+    if (session->Q[0] != 0x03U && p521_scalar_neg(ctx, &coef, &coef) != P521_OK) {
         st = P521_ERR_BACKEND;
         goto cleanup;
     }
 
-    /* Check s*G + (-coef)*Pi == Ri via Shamir's trick */
-    if (p521_scalar_neg(ctx, &coef, &coef) != P521_OK ||
-        p521_point_mul_add(ctx, lhs, &s, &coef, Pi) != P521_OK) {
-        st = P521_ERR_BACKEND;
-        goto cleanup;
+    /*
+     * Single combined check:
+     *   s*G + (-e*a*g*gacc)*Pi + (-g_R*b)*R2 + (-g_R)*R1 == O
+     * where g_R = -1 if session->r_negated else +1.
+     */
+    if (!session->r_negated) {
+        if (p521_point_neg(ctx, R1, R1) != P521_OK ||
+            p521_scalar_neg(ctx, &b, &b) != P521_OK) {
+            st = P521_ERR_BACKEND;
+            goto cleanup;
+        }
     }
+    p521_scalar_from_u64(&one, 1);
 
-    st = p521_point_equal(ctx, lhs, Ri) ? P521_OK : P521_ERR_VERIFY_FAILED;
+    p521_scalar_t msm_s[3] = { coef, b, one };
+    p521_point_t *msm_p[3] = { Pi, R2, R1 };
+    st = p521_point_msm(ctx, chk, &s, 3U, msm_s, msm_p);
+    if (st != P521_OK) goto cleanup;
+
+    st = p521_point_is_infinity(ctx, chk) ? P521_OK : P521_ERR_VERIFY_FAILED;
 
 cleanup:
     p521_scalar_clear(&s);
@@ -798,12 +797,11 @@ cleanup:
     p521_scalar_clear(&a);
     p521_scalar_clear(&gacc);
     p521_scalar_clear(&coef);
+    p521_scalar_clear(&one);
     p521_point_free(R1);
     p521_point_free(R2);
-    p521_point_free(Ri);
     p521_point_free(Pi);
-    p521_point_free(lhs);
-    p521_point_free(term);
+    p521_point_free(chk);
     return st;
 }
 
@@ -831,8 +829,13 @@ p521_status_t p521_musig_partial_sig_agg(p521_ctx_t *ctx,
         goto cleanup;
     }
 
-    st = p521_pubkey_verify(ctx, session->Q);
+    /* Decompress and validate session->Q once; flip to even-y for final verify */
+    st = p521_point_from_compressed(ctx, Q_even, session->Q);
     if (st != P521_OK) goto cleanup;
+    if (session->Q[0] == 0x03U) {
+        st = p521_point_neg(ctx, Q_even, Q_even);
+        if (st != P521_OK) goto cleanup;
+    }
     if (!p521_fe_is_canonical(ctx, session->R_x)) {
         st = P521_ERR_INVALID_POINT;
         goto cleanup;
@@ -863,18 +866,9 @@ p521_status_t p521_musig_partial_sig_agg(p521_ctx_t *ctx,
     if (st != P521_OK) goto cleanup;
 
     /* Verify final signature against session->Q_x and session->e before returning P521_OK */
-    if (p521_point_from_xonly(ctx, Q_even, session->Q + 1) != P521_OK ||
-        p521_scalar_neg(ctx, &tmp, &e) != P521_OK ||
-        p521_point_mul_add(ctx, R_chk, &acc, &tmp, Q_even) != P521_OK) {
-        st = P521_ERR_VERIFY_FAILED;
-        goto cleanup;
-    }
-    uint8_t calc_rx[P521_XONLY_PUBKEY_SIZE];
-    int r_odd = 0;
-    if (p521_point_is_infinity(ctx, R_chk) ||
-        p521_point_to_xonly(ctx, calc_rx, &r_odd, R_chk) != P521_OK ||
-        r_odd ||
-        p521_backend_ct_memcmp(calc_rx, session->R_x, P521_XONLY_PUBKEY_SIZE) != 0) {
+    if (p521_scalar_neg(ctx, &tmp, &e) != P521_OK ||
+        p521_point_mul_add(ctx, R_chk, &acc, &tmp, Q_even) != P521_OK ||
+        !p521_point_verify_xonly_even(ctx, R_chk, session->R_x)) {
         st = P521_ERR_VERIFY_FAILED;
         goto cleanup;
     }
