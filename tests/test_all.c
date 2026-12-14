@@ -385,6 +385,59 @@ static void test_frost(p521_ctx_t *ctx) {
     test_frost_sign_subset(ctx, dkg_shares, dkg_pubs, d2, 2, "FROST DKG subset {2,3}");
     test_frost_sign_subset(ctx, dkg_shares, dkg_pubs, d3, 2, "FROST DKG subset {1,3}");
 
+    /* 5c. FROST security regression checks */
+    /* MitM replacing participant 1's own R1 package with a valid-PoK attacker package must fail */
+    p521_frost_dkg_secret_t evil_sec;
+    p521_frost_dkg_r1_pkg_t evil_r1_1;
+    CHECK(p521_frost_dkg_round1(ctx, 1, DKG_T, DKG_N, &evil_sec, &evil_r1_1) == P521_OK);
+    p521_frost_dkg_r1_pkg_t mitm_r1[DKG_N] = { evil_r1_1, r1[1], r1[2] };
+    p521_frost_dkg_r2_pkg_t tmp_r2[DKG_N];
+    p521_frost_key_share_t tmp_ks;
+    CHECK(p521_frost_dkg_round2(ctx, &dkg_sec[0], mitm_r1, DKG_N, tmp_r2) == P521_ERR_VERIFY_FAILED);
+    CHECK(p521_frost_dkg_finalize(ctx, &dkg_sec[0], mitm_r1, DKG_N, r2_recv[0], DKG_N,
+                                  &tmp_ks, NULL) == P521_ERR_VERIFY_FAILED);
+
+    /* Tampered self R2 share in finalize must fail */
+    p521_frost_dkg_r2_pkg_t bad_self_r2[DKG_N];
+    memcpy(bad_self_r2, r2_recv[0], sizeof(bad_self_r2));
+    bad_self_r2[0].share[P521_SCALAR_SIZE - 1] ^= 0x01;
+    CHECK(p521_frost_dkg_finalize(ctx, &dkg_sec[0], r1, DKG_N, bad_self_r2, DKG_N,
+                                  &tmp_ks, NULL) == P521_ERR_VERIFY_FAILED);
+
+    /* NULL commitments / duplicate IDs in finalize must fail cleanly (no crash) */
+    p521_frost_dkg_r1_pkg_t null_comm_r1[DKG_N] = { r1[0], r1[1], r1[2] };
+    null_comm_r1[2].commitments = NULL;
+    CHECK(p521_frost_dkg_finalize(ctx, &dkg_sec[0], null_comm_r1, DKG_N, r2_recv[0], DKG_N,
+                                  &tmp_ks, NULL) == P521_ERR_INVALID_ARG);
+    p521_frost_dkg_r1_pkg_t dup_r1[DKG_N] = { r1[0], r1[1], r1[1] };
+    CHECK(p521_frost_dkg_finalize(ctx, &dkg_sec[0], dup_r1, DKG_N, r2_recv[0], DKG_N,
+                                  &tmp_ks, NULL) == P521_ERR_DUPLICATE_ID);
+
+    p521_frost_dkg_secret_free(&evil_sec);
+    p521_frost_dkg_r1_pkg_free(&evil_r1_1);
+
+    /* Repeated static aux_rand in frost_nonce_gen MUST produce distinct nonces (CSPRNG hedging) */
+    uint8_t static_aux[P521_AUX_RAND_SIZE] = {0x42};
+    p521_frost_secnonce_t sn_a, sn_b;
+    p521_frost_commitment_t cm_a, cm_b;
+    CHECK(p521_frost_nonce_gen(ctx, &sn_a, &cm_a, &dkg_shares[0], static_aux) == P521_OK);
+    CHECK(p521_frost_nonce_gen(ctx, &sn_b, &cm_b, &dkg_shares[0], static_aux) == P521_OK);
+    CHECK(memcmp(cm_a.hiding, cm_b.hiding, P521_PUBKEY_SIZE) != 0);
+
+    /* RFC 9591 §5.2: tampering with signer's own (D_i, E_i) in commitments must fail & wipe secnonce */
+    p521_frost_commitment_t sign_comms[2] = { cm_a, cm_b };
+    CHECK(p521_frost_nonce_gen(ctx, &sn_b, &sign_comms[1], &dkg_shares[1], NULL) == P521_OK);
+    /* Replace signer 1's hiding commitment with signer 2's valid point */
+    memcpy(sign_comms[0].hiding, sign_comms[1].hiding, P521_PUBKEY_SIZE);
+    p521_frost_sig_share_t bad_sig_sh;
+    CHECK(p521_frost_sign_share(ctx, &bad_sig_sh, &sn_a, &dkg_shares[0],
+                                sign_comms, 2, (const uint8_t *)"tampered", 8) == P521_ERR_VERIFY_FAILED);
+    CHECK(sn_a.magic == 0);
+    p521_memzero(&sn_b, sizeof(sn_b));
+
+    /* Out-of-range max_signers (including UINT32_MAX) must reject without overflow */
+    CHECK(p521_frost_keygen_dealer(ctx, 2, UINT32_MAX, NULL, shares, NULL) == P521_ERR_INVALID_ARG);
+
     for (uint32_t i = 0; i < DKG_N; ++i) {
         p521_frost_dkg_secret_free(&dkg_sec[i]);
         p521_frost_dkg_r1_pkg_free(&r1[i]);

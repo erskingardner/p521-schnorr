@@ -26,6 +26,8 @@ extern "C" {
 #define P521_BIP32_CHAINCODE_SIZE 64  /* 512-bit chain code */
 #define P521_BIP32_HARDENED_BIT   0x80000000U
 
+#define P521_FROST_MAX_PARTICIPANTS 65535U /* Upper bound on FROST group size */
+
 /* ============================================================================
  * Error Codes
  * ============================================================================ */
@@ -292,6 +294,8 @@ typedef struct {
     uint32_t id;
     uint8_t hiding[P521_SCALAR_SIZE];    /* d_i */
     uint8_t binding[P521_SCALAR_SIZE];   /* e_i */
+    uint8_t hiding_pub[P521_PUBKEY_SIZE];  /* D_i = d_i * G (RFC 9591 §5.2 self-check) */
+    uint8_t binding_pub[P521_PUBKEY_SIZE]; /* E_i = e_i * G (RFC 9591 §5.2 self-check) */
 } p521_frost_secnonce_t;
 
 typedef struct {
@@ -384,7 +388,12 @@ p521_status_t p521_frost_dkg_finalize(p521_ctx_t *ctx,
 
 /* --- FROST 2-Round Signing --- */
 
-/** Round 1: generate one-shot signing nonces and public commitments. */
+/**
+ * Round 1: generate one-shot signing nonces and public commitments.
+ * Always samples 64 bytes of fresh CSPRNG randomness; if `aux_rand` is non-NULL,
+ * it is mixed into the CSPRNG output as additional hedging entropy.
+ * SECURITY: Never copy or serialize `secnonce_out`.
+ */
 p521_status_t p521_frost_nonce_gen(p521_ctx_t *ctx,
                                    p521_frost_secnonce_t *secnonce_out,
                                    p521_frost_commitment_t *commitment_out,

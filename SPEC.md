@@ -71,7 +71,7 @@ Because $n$ is 521 bits (> 512 bits), SHA-512 alone cannot produce unbiased scal
 
 - Participant IDs: `uint32_t` in $[1, n - 1]$ (encoded as 4-byte big-endian in hashes).
 - Supports both **Trusted Dealer** keygen and 2-round **Pedersen DKG** (with Schnorr PoK `P521/FROST/dkg_pop` and Feldman VSS verification).
-- 2-round signing with binding factor $\rho_j = \text{tagged\_hash\_to\_scalar}(\text{"P521/FROST/rho"}, \text{be32}(j) \| \text{be64}(\text{len}(m)) \| m \| B)$ where $B$ is the ID-sorted concatenation of `be32(j) || compress(D_j) || compress(E_j)`.
+- 2-round signing with binding factor $\rho_j = \text{tagged\_hash\_to\_scalar}(\text{"P521/FROST/rho"}, \text{compress}(Y) \| \text{be64}(\text{len}(m)) \| m \| B \| \text{be32}(j))$ where $Y$ is the 67-byte compressed group public key and $B$ is the ID-sorted concatenation of `be32(k) || compress(D_k) || compress(E_k)`.
 - BIP340 parity adjustments on $R$ and group pubkey $Y$ yield a standard 132-byte BIP340 Schnorr signature.
 
 ## 7. BIP32 HD Derivation

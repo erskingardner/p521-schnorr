@@ -129,4 +129,12 @@ p521_status_t      p521_tagged_final(p521_tagged_ctx_t *t, uint8_t *out, size_t 
 p521_status_t      p521_tagged_final_scalar(p521_ctx_t *ctx, p521_tagged_ctx_t *t,
                                             p521_scalar_t *out);
 
+/* --- Internal Deterministic Helpers for KAT Vector Verification --- */
+p521_status_t      p521_frost_nonce_gen_internal_det(
+                       p521_ctx_t *ctx,
+                       p521_frost_secnonce_t *secnonce_out,
+                       p521_frost_commitment_t *commitment_out,
+                       const p521_frost_key_share_t *key_share,
+                       const uint8_t rand64[P521_AUX_RAND_SIZE]);
+
 #endif /* P521_BACKEND_H */
