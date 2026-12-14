@@ -41,14 +41,15 @@ p521_status_t p521_musig_keyagg(p521_ctx_t *ctx,
 
     p521_status_t st = P521_ERR_BACKEND;
     p521_tagged_ctx_t *hl = NULL;
-    p521_point_t  *Q = p521_point_new(ctx);
-    p521_point_t  *P = p521_point_new(ctx);
-    p521_point_t  *term = p521_point_new(ctx);
-    p521_scalar_t *a = p521_scalar_new();
-    p521_scalar_t *one = p521_scalar_new();
-    p521_scalar_t *zero = p521_scalar_new();
+    p521_point_t *Q = p521_point_new(ctx);
+    p521_point_t *P = p521_point_new(ctx);
+    p521_point_t *term = p521_point_new(ctx);
+    p521_scalar_t a, one, zero;
+    memset(&a, 0, sizeof(a));
+    memset(&one, 0, sizeof(one));
+    memset(&zero, 0, sizeof(zero));
 
-    if (!Q || !P || !term || !a || !one || !zero) {
+    if (!Q || !P || !term) {
         st = P521_ERR_ALLOC;
         goto cleanup;
     }
@@ -86,10 +87,10 @@ p521_status_t p521_musig_keyagg(p521_ctx_t *ctx,
     for (size_t i = 0; i < n_pubkeys; ++i) {
         st = p521_point_from_compressed(ctx, P, pubkeys[i]);
         if (st != P521_OK) goto cleanup;
-        st = musig_keyagg_coef(ctx, a, keyagg->keyagg_list_hash,
+        st = musig_keyagg_coef(ctx, &a, keyagg->keyagg_list_hash,
                                keyagg->pk2, keyagg->has_pk2, pubkeys[i]);
         if (st != P521_OK) goto cleanup;
-        st = p521_point_mul(ctx, term, a, P);
+        st = p521_point_mul(ctx, term, &a, P);
         if (st != P521_OK) goto cleanup;
         st = p521_point_add(ctx, Q, Q, term);
         if (st != P521_OK) goto cleanup;
@@ -103,10 +104,10 @@ p521_status_t p521_musig_keyagg(p521_ctx_t *ctx,
     st = p521_point_to_compressed(ctx, keyagg->Q, Q);
     if (st != P521_OK) goto cleanup;
 
-    st = p521_scalar_from_u64(one, 1);
-    if (st == P521_OK) st = p521_scalar_from_u64(zero, 0);
-    if (st == P521_OK) st = p521_scalar_to_bytes(ctx, keyagg->gacc, one);
-    if (st == P521_OK) st = p521_scalar_to_bytes(ctx, keyagg->tacc, zero);
+    st = p521_scalar_from_u64(&one, 1);
+    if (st == P521_OK) st = p521_scalar_from_u64(&zero, 0);
+    if (st == P521_OK) st = p521_scalar_to_bytes(ctx, keyagg->gacc, &one);
+    if (st == P521_OK) st = p521_scalar_to_bytes(ctx, keyagg->tacc, &zero);
     if (st != P521_OK) goto cleanup;
 
     if (xonly_agg_pk) {
@@ -119,9 +120,7 @@ cleanup:
     p521_point_free(Q);
     p521_point_free(P);
     p521_point_free(term);
-    p521_scalar_free(a);
-    p521_scalar_free(one);
-    p521_scalar_free(zero);
+    p521_scalar_clear(&a);
     return st;
 }
 
@@ -134,24 +133,25 @@ p521_status_t p521_musig_keyagg_tweak(p521_ctx_t *ctx,
     if (!ctx || !keyagg || !tweak) return P521_ERR_INVALID_ARG;
 
     p521_status_t st = P521_ERR_BACKEND;
-    p521_point_t  *Q = p521_point_new(ctx);
-    p521_point_t  *T = p521_point_new(ctx);
-    p521_scalar_t *t = p521_scalar_new();
-    p521_scalar_t *gacc = p521_scalar_new();
-    p521_scalar_t *tacc = p521_scalar_new();
+    p521_point_t *Q = p521_point_new(ctx);
+    p521_point_t *T = p521_point_new(ctx);
+    p521_scalar_t t, gacc, tacc;
+    memset(&t, 0, sizeof(t));
+    memset(&gacc, 0, sizeof(gacc));
+    memset(&tacc, 0, sizeof(tacc));
 
-    if (!Q || !T || !t || !gacc || !tacc) {
+    if (!Q || !T) {
         st = P521_ERR_ALLOC;
         goto cleanup;
     }
 
     st = p521_point_from_compressed(ctx, Q, keyagg->Q);
     if (st != P521_OK) goto cleanup;
-    st = p521_scalar_from_bytes(ctx, t, tweak);
+    st = p521_scalar_from_bytes(ctx, &t, tweak);
     if (st != P521_OK) goto cleanup;
-    st = p521_scalar_from_bytes(ctx, gacc, keyagg->gacc);
+    st = p521_scalar_from_bytes(ctx, &gacc, keyagg->gacc);
     if (st != P521_OK) goto cleanup;
-    st = p521_scalar_from_bytes(ctx, tacc, keyagg->tacc);
+    st = p521_scalar_from_bytes(ctx, &tacc, keyagg->tacc);
     if (st != P521_OK) goto cleanup;
 
     if (is_xonly) {
@@ -159,15 +159,15 @@ p521_status_t p521_musig_keyagg_tweak(p521_ctx_t *ctx,
         if (odd < 0) { st = P521_ERR_BACKEND; goto cleanup; }
         if (odd) {
             if ((st = p521_point_neg(ctx, Q, Q)) != P521_OK ||
-                (st = p521_scalar_neg(ctx, gacc, gacc)) != P521_OK ||
-                (st = p521_scalar_neg(ctx, tacc, tacc)) != P521_OK) {
+                (st = p521_scalar_neg(ctx, &gacc, &gacc)) != P521_OK ||
+                (st = p521_scalar_neg(ctx, &tacc, &tacc)) != P521_OK) {
                 goto cleanup;
             }
         }
     }
 
     /* Q' = Q + t*G; tacc' = tacc + t mod n */
-    if ((st = p521_point_mul_gen(ctx, T, t)) != P521_OK ||
+    if ((st = p521_point_mul_gen(ctx, T, &t)) != P521_OK ||
         (st = p521_point_add(ctx, Q, Q, T)) != P521_OK) {
         goto cleanup;
     }
@@ -175,12 +175,12 @@ p521_status_t p521_musig_keyagg_tweak(p521_ctx_t *ctx,
         st = P521_ERR_INVALID_POINT;
         goto cleanup;
     }
-    st = p521_scalar_add(ctx, tacc, tacc, t);
+    st = p521_scalar_add(ctx, &tacc, &tacc, &t);
     if (st != P521_OK) goto cleanup;
 
     if ((st = p521_point_to_compressed(ctx, keyagg->Q, Q)) != P521_OK ||
-        (st = p521_scalar_to_bytes(ctx, keyagg->gacc, gacc)) != P521_OK ||
-        (st = p521_scalar_to_bytes(ctx, keyagg->tacc, tacc)) != P521_OK) {
+        (st = p521_scalar_to_bytes(ctx, keyagg->gacc, &gacc)) != P521_OK ||
+        (st = p521_scalar_to_bytes(ctx, keyagg->tacc, &tacc)) != P521_OK) {
         goto cleanup;
     }
 
@@ -195,9 +195,9 @@ p521_status_t p521_musig_keyagg_tweak(p521_ctx_t *ctx,
 cleanup:
     p521_point_free(Q);
     p521_point_free(T);
-    p521_scalar_free(t);
-    p521_scalar_free(gacc);
-    p521_scalar_free(tacc);
+    p521_scalar_clear(&t);
+    p521_scalar_clear(&gacc);
+    p521_scalar_clear(&tacc);
     return st;
 }
 
@@ -234,11 +234,12 @@ p521_status_t p521_musig_nonce_gen_internal_det(
     uint8_t aux_hash[P521_SCALAR_SIZE];
     uint8_t derived_pk[P521_PUBKEY_SIZE];
 
-    p521_scalar_t *k[2] = { p521_scalar_new(), p521_scalar_new() };
-    p521_point_t  *R[2] = { p521_point_new(ctx), p521_point_new(ctx) };
+    p521_scalar_t k[2];
+    memset(k, 0, sizeof(k));
+    p521_point_t *R[2] = { p521_point_new(ctx), p521_point_new(ctx) };
 
     memset(secnonce, 0, sizeof(*secnonce));
-    if (!k[0] || !k[1] || !R[0] || !R[1]) {
+    if (!R[0] || !R[1]) {
         st = P521_ERR_ALLOC;
         goto cleanup;
     }
@@ -293,22 +294,22 @@ p521_status_t p521_musig_nonce_gen_internal_det(
             st = p521_tagged_update(h, extra_in, extra_in_len);
         }
         if (st == P521_OK) st = p521_tagged_update(h, &idx, 1);
-        if (st == P521_OK) st = p521_tagged_final_scalar(ctx, h, k[idx]);
+        if (st == P521_OK) st = p521_tagged_final_scalar(ctx, h, &k[idx]);
         p521_tagged_free(h);
         if (st != P521_OK) goto cleanup;
 
-        if (p521_scalar_is_zero(k[idx])) {
+        if (p521_scalar_is_zero(&k[idx])) {
             st = P521_ERR_BACKEND;
             goto cleanup;
         }
-        st = p521_point_mul_gen(ctx, R[idx], k[idx]);
+        st = p521_point_mul_gen(ctx, R[idx], &k[idx]);
         if (st != P521_OK) goto cleanup;
         st = p521_point_to_compressed(ctx, pubnonce + (size_t)idx * P521_PUBKEY_SIZE, R[idx]);
         if (st != P521_OK) goto cleanup;
     }
 
-    st = p521_scalar_to_bytes(ctx, secnonce->k1, k[0]);
-    if (st == P521_OK) st = p521_scalar_to_bytes(ctx, secnonce->k2, k[1]);
+    st = p521_scalar_to_bytes(ctx, secnonce->k1, &k[0]);
+    if (st == P521_OK) st = p521_scalar_to_bytes(ctx, secnonce->k2, &k[1]);
     if (st != P521_OK) goto cleanup;
 
     memcpy(secnonce->pubkey, pubkey, P521_PUBKEY_SIZE);
@@ -321,8 +322,8 @@ cleanup:
         p521_backend_memzero(secnonce, sizeof(*secnonce));
         p521_backend_memzero(pubnonce, P521_MUSIG_PUBNONCE_SIZE);
     }
-    p521_scalar_free(k[0]);
-    p521_scalar_free(k[1]);
+    p521_scalar_clear(&k[0]);
+    p521_scalar_clear(&k[1]);
     p521_point_free(R[0]);
     p521_point_free(R[1]);
     p521_backend_memzero(rand_prime, sizeof(rand_prime));
@@ -422,17 +423,18 @@ p521_status_t p521_musig_nonce_process(p521_ctx_t *ctx,
     memset(session, 0, sizeof(*session));
 
     p521_status_t st = P521_ERR_BACKEND;
-    p521_point_t  *R1 = p521_point_new(ctx);
-    p521_point_t  *R2 = p521_point_new(ctx);
-    p521_point_t  *R = p521_point_new(ctx);
-    p521_point_t  *bR2 = p521_point_new(ctx);
-    p521_scalar_t *b = p521_scalar_new();
-    p521_scalar_t *e = p521_scalar_new();
-    p521_scalar_t *gacc_chk = p521_scalar_new();
-    p521_scalar_t *tacc_chk = p521_scalar_new();
+    p521_point_t *R1 = p521_point_new(ctx);
+    p521_point_t *R2 = p521_point_new(ctx);
+    p521_point_t *R = p521_point_new(ctx);
+    p521_point_t *bR2 = p521_point_new(ctx);
+    p521_scalar_t b, e, gacc_chk, tacc_chk;
+    memset(&b, 0, sizeof(b));
+    memset(&e, 0, sizeof(e));
+    memset(&gacc_chk, 0, sizeof(gacc_chk));
+    memset(&tacc_chk, 0, sizeof(tacc_chk));
     p521_tagged_ctx_t *h = NULL;
 
-    if (!R1 || !R2 || !R || !bR2 || !b || !e || !gacc_chk || !tacc_chk) {
+    if (!R1 || !R2 || !R || !bR2) {
         st = P521_ERR_ALLOC;
         goto cleanup;
     }
@@ -442,9 +444,9 @@ p521_status_t p521_musig_nonce_process(p521_ctx_t *ctx,
         st = P521_ERR_INVALID_POINT;
         goto cleanup;
     }
-    if (p521_scalar_from_bytes(ctx, gacc_chk, keyagg->gacc) != P521_OK ||
-        p521_scalar_is_zero(gacc_chk) ||
-        p521_scalar_from_bytes(ctx, tacc_chk, keyagg->tacc) != P521_OK) {
+    if (p521_scalar_from_bytes(ctx, &gacc_chk, keyagg->gacc) != P521_OK ||
+        p521_scalar_is_zero(&gacc_chk) ||
+        p521_scalar_from_bytes(ctx, &tacc_chk, keyagg->tacc) != P521_OK) {
         st = P521_ERR_INVALID_SCALAR;
         goto cleanup;
     }
@@ -472,7 +474,7 @@ p521_status_t p521_musig_nonce_process(p521_ctx_t *ctx,
     if ((st = p521_tagged_update(h, aggnonce, P521_MUSIG_AGGNONCE_SIZE)) != P521_OK ||
         (st = p521_tagged_update(h, Q_x, P521_XONLY_PUBKEY_SIZE)) != P521_OK ||
         (st = p521_tagged_update(h, msg, msg_len)) != P521_OK ||
-        (st = p521_tagged_final_scalar(ctx, h, b)) != P521_OK) {
+        (st = p521_tagged_final_scalar(ctx, h, &b)) != P521_OK) {
         goto cleanup;
     }
     p521_tagged_free(h);
@@ -482,7 +484,7 @@ p521_status_t p521_musig_nonce_process(p521_ctx_t *ctx,
     if (p521_point_is_infinity(ctx, R2)) {
         st = p521_point_copy(R, R1);
     } else {
-        st = p521_point_mul(ctx, bR2, b, R2);
+        st = p521_point_mul(ctx, bR2, &b, R2);
         if (st == P521_OK) st = p521_point_add(ctx, R, R1, bR2);
     }
     if (st != P521_OK) goto cleanup;
@@ -503,14 +505,14 @@ p521_status_t p521_musig_nonce_process(p521_ctx_t *ctx,
     if ((st = p521_tagged_update(h, session->R_x, P521_XONLY_PUBKEY_SIZE)) != P521_OK ||
         (st = p521_tagged_update(h, Q_x, P521_XONLY_PUBKEY_SIZE)) != P521_OK ||
         (st = p521_tagged_update(h, msg, msg_len)) != P521_OK ||
-        (st = p521_tagged_final_scalar(ctx, h, e)) != P521_OK) {
+        (st = p521_tagged_final_scalar(ctx, h, &e)) != P521_OK) {
         goto cleanup;
     }
     p521_tagged_free(h);
     h = NULL;
 
-    if ((st = p521_scalar_to_bytes(ctx, session->b, b)) != P521_OK ||
-        (st = p521_scalar_to_bytes(ctx, session->e, e)) != P521_OK) {
+    if ((st = p521_scalar_to_bytes(ctx, session->b, &b)) != P521_OK ||
+        (st = p521_scalar_to_bytes(ctx, session->e, &e)) != P521_OK) {
         goto cleanup;
     }
 
@@ -531,10 +533,10 @@ cleanup:
     p521_point_free(R2);
     p521_point_free(R);
     p521_point_free(bR2);
-    p521_scalar_free(b);
-    p521_scalar_free(e);
-    p521_scalar_free(gacc_chk);
-    p521_scalar_free(tacc_chk);
+    p521_scalar_clear(&b);
+    p521_scalar_clear(&e);
+    p521_scalar_clear(&gacc_chk);
+    p521_scalar_clear(&tacc_chk);
     return st;
 }
 
@@ -565,20 +567,16 @@ p521_status_t p521_musig_partial_sign(p521_ctx_t *ctx,
 
     p521_status_t st = P521_ERR_BACKEND;
     uint8_t derived_pk[P521_PUBKEY_SIZE];
-    p521_scalar_t *k1 = p521_scalar_new();
-    p521_scalar_t *k2 = p521_scalar_new();
-    p521_scalar_t *d  = p521_scalar_new();
-    p521_scalar_t *b  = p521_scalar_new();
-    p521_scalar_t *e  = p521_scalar_new();
-    p521_scalar_t *a  = p521_scalar_new();
-    p521_scalar_t *gacc = p521_scalar_new();
-    p521_scalar_t *tmp = p521_scalar_new();
-    p521_scalar_t *s   = p521_scalar_new();
-
-    if (!k1 || !k2 || !d || !b || !e || !a || !gacc || !tmp || !s) {
-        st = P521_ERR_ALLOC;
-        goto cleanup;
-    }
+    p521_scalar_t k1, k2, d, b, e, a, gacc, tmp, s;
+    memset(&k1, 0, sizeof(k1));
+    memset(&k2, 0, sizeof(k2));
+    memset(&d, 0, sizeof(d));
+    memset(&b, 0, sizeof(b));
+    memset(&e, 0, sizeof(e));
+    memset(&a, 0, sizeof(a));
+    memset(&gacc, 0, sizeof(gacc));
+    memset(&tmp, 0, sizeof(tmp));
+    memset(&s, 0, sizeof(s));
 
     st = p521_pubkey_create(ctx, derived_pk, seckey);
     if (st != P521_OK) goto cleanup;
@@ -587,51 +585,51 @@ p521_status_t p521_musig_partial_sign(p521_ctx_t *ctx,
         goto cleanup;
     }
 
-    if ((st = p521_scalar_from_bytes(ctx, k1, local_sn.k1)) != P521_OK ||
-        (st = p521_scalar_from_bytes(ctx, k2, local_sn.k2)) != P521_OK ||
-        (st = p521_scalar_from_bytes(ctx, d, seckey)) != P521_OK ||
-        (st = p521_scalar_from_bytes(ctx, b, session->b)) != P521_OK ||
-        (st = p521_scalar_from_bytes(ctx, e, session->e)) != P521_OK ||
-        (st = p521_scalar_from_bytes(ctx, gacc, session->gacc)) != P521_OK) {
+    if ((st = p521_scalar_from_bytes(ctx, &k1, local_sn.k1)) != P521_OK ||
+        (st = p521_scalar_from_bytes(ctx, &k2, local_sn.k2)) != P521_OK ||
+        (st = p521_scalar_from_bytes(ctx, &d, seckey)) != P521_OK ||
+        (st = p521_scalar_from_bytes(ctx, &b, session->b)) != P521_OK ||
+        (st = p521_scalar_from_bytes(ctx, &e, session->e)) != P521_OK ||
+        (st = p521_scalar_from_bytes(ctx, &gacc, session->gacc)) != P521_OK) {
         goto cleanup;
     }
 
-    if (p521_scalar_is_zero(k1) || p521_scalar_is_zero(k2) || p521_scalar_is_zero(d)) {
+    if (p521_scalar_is_zero(&k1) || p521_scalar_is_zero(&k2) || p521_scalar_is_zero(&d)) {
         st = P521_ERR_INVALID_KEY;
         goto cleanup;
     }
 
     /* Negate k1, k2 if aggregate R had odd y */
     if (session->r_negated) {
-        if ((st = p521_scalar_neg(ctx, k1, k1)) != P521_OK ||
-            (st = p521_scalar_neg(ctx, k2, k2)) != P521_OK) {
+        if ((st = p521_scalar_neg(ctx, &k1, &k1)) != P521_OK ||
+            (st = p521_scalar_neg(ctx, &k2, &k2)) != P521_OK) {
             goto cleanup;
         }
     }
 
     /* d_eff = g * gacc * d where g = -1 if y(Q) is odd else 1 */
     if (session->Q[0] == 0x03U) {
-        st = p521_scalar_neg(ctx, d, d);
+        st = p521_scalar_neg(ctx, &d, &d);
         if (st != P521_OK) goto cleanup;
     }
-    st = p521_scalar_mul(ctx, d, d, gacc);
+    st = p521_scalar_mul(ctx, &d, &d, &gacc);
     if (st != P521_OK) goto cleanup;
 
     /* KeyAgg coefficient a for this signer */
-    st = musig_keyagg_coef(ctx, a, keyagg->keyagg_list_hash,
+    st = musig_keyagg_coef(ctx, &a, keyagg->keyagg_list_hash,
                            keyagg->pk2, keyagg->has_pk2, derived_pk);
     if (st != P521_OK) goto cleanup;
 
     /* s = k1 + b*k2 + e*a*d_eff mod n */
-    if ((st = p521_scalar_mul(ctx, tmp, b, k2)) != P521_OK ||
-        (st = p521_scalar_add(ctx, s, k1, tmp)) != P521_OK ||
-        (st = p521_scalar_mul(ctx, tmp, e, a)) != P521_OK ||
-        (st = p521_scalar_mul(ctx, tmp, tmp, d)) != P521_OK ||
-        (st = p521_scalar_add(ctx, s, s, tmp)) != P521_OK) {
+    if ((st = p521_scalar_mul(ctx, &tmp, &b, &k2)) != P521_OK ||
+        (st = p521_scalar_add(ctx, &s, &k1, &tmp)) != P521_OK ||
+        (st = p521_scalar_mul(ctx, &tmp, &e, &a)) != P521_OK ||
+        (st = p521_scalar_mul(ctx, &tmp, &tmp, &d)) != P521_OK ||
+        (st = p521_scalar_add(ctx, &s, &s, &tmp)) != P521_OK) {
         goto cleanup;
     }
 
-    st = p521_scalar_to_bytes(ctx, partial_sig, s);
+    st = p521_scalar_to_bytes(ctx, partial_sig, &s);
     if (st != P521_OK) goto cleanup;
 
     /* BIP327 PartialSigVerifyInternal: defend against fault attacks during signing */
@@ -643,15 +641,15 @@ p521_status_t p521_musig_partial_sign(p521_ctx_t *ctx,
 
 cleanup:
     p521_backend_memzero(&local_sn, sizeof(local_sn));
-    p521_scalar_free(k1);
-    p521_scalar_free(k2);
-    p521_scalar_free(d);
-    p521_scalar_free(b);
-    p521_scalar_free(e);
-    p521_scalar_free(a);
-    p521_scalar_free(gacc);
-    p521_scalar_free(tmp);
-    p521_scalar_free(s);
+    p521_scalar_clear(&k1);
+    p521_scalar_clear(&k2);
+    p521_scalar_clear(&d);
+    p521_scalar_clear(&b);
+    p521_scalar_clear(&e);
+    p521_scalar_clear(&a);
+    p521_scalar_clear(&gacc);
+    p521_scalar_clear(&tmp);
+    p521_scalar_clear(&s);
     return st;
 }
 
@@ -669,32 +667,32 @@ p521_status_t p521_musig_partial_sig_verify(p521_ctx_t *ctx,
     }
 
     p521_status_t st = P521_ERR_VERIFY_FAILED;
-    p521_scalar_t *s    = p521_scalar_new();
-    p521_scalar_t *b    = p521_scalar_new();
-    p521_scalar_t *e    = p521_scalar_new();
-    p521_scalar_t *a    = p521_scalar_new();
-    p521_scalar_t *gacc = p521_scalar_new();
-    p521_scalar_t *coef = p521_scalar_new();
-    p521_point_t  *R1   = p521_point_new(ctx);
-    p521_point_t  *R2   = p521_point_new(ctx);
-    p521_point_t  *Ri   = p521_point_new(ctx);
-    p521_point_t  *Pi   = p521_point_new(ctx);
-    p521_point_t  *lhs  = p521_point_new(ctx);
-    p521_point_t  *rhs  = p521_point_new(ctx);
-    p521_point_t  *term = p521_point_new(ctx);
+    p521_scalar_t s, b, e, a, gacc, coef;
+    memset(&s, 0, sizeof(s));
+    memset(&b, 0, sizeof(b));
+    memset(&e, 0, sizeof(e));
+    memset(&a, 0, sizeof(a));
+    memset(&gacc, 0, sizeof(gacc));
+    memset(&coef, 0, sizeof(coef));
+    p521_point_t *R1   = p521_point_new(ctx);
+    p521_point_t *R2   = p521_point_new(ctx);
+    p521_point_t *Ri   = p521_point_new(ctx);
+    p521_point_t *Pi   = p521_point_new(ctx);
+    p521_point_t *lhs  = p521_point_new(ctx);
+    p521_point_t *rhs  = p521_point_new(ctx);
+    p521_point_t *term = p521_point_new(ctx);
 
-    if (!s || !b || !e || !a || !gacc || !coef ||
-        !R1 || !R2 || !Ri || !Pi || !lhs || !rhs || !term) {
+    if (!R1 || !R2 || !Ri || !Pi || !lhs || !rhs || !term) {
         st = P521_ERR_ALLOC;
         goto cleanup;
     }
 
     if (p521_pubkey_verify(ctx, session->Q) != P521_OK ||
-        p521_scalar_from_bytes(ctx, s, partial_sig) != P521_OK ||
-        p521_scalar_from_bytes(ctx, b, session->b) != P521_OK ||
-        p521_scalar_from_bytes(ctx, e, session->e) != P521_OK ||
-        p521_scalar_from_bytes(ctx, gacc, session->gacc) != P521_OK ||
-        p521_scalar_is_zero(gacc) ||
+        p521_scalar_from_bytes(ctx, &s, partial_sig) != P521_OK ||
+        p521_scalar_from_bytes(ctx, &b, session->b) != P521_OK ||
+        p521_scalar_from_bytes(ctx, &e, session->e) != P521_OK ||
+        p521_scalar_from_bytes(ctx, &gacc, session->gacc) != P521_OK ||
+        p521_scalar_is_zero(&gacc) ||
         p521_point_from_compressed(ctx, R1, pubnonce) != P521_OK ||
         p521_point_from_compressed(ctx, R2, pubnonce + P521_PUBKEY_SIZE) != P521_OK ||
         p521_point_from_compressed(ctx, Pi, pubkey) != P521_OK) {
@@ -703,7 +701,7 @@ p521_status_t p521_musig_partial_sig_verify(p521_ctx_t *ctx,
     }
 
     /* Ri = R1 + b*R2; negate if session->r_negated */
-    if (p521_point_mul(ctx, term, b, R2) != P521_OK ||
+    if (p521_point_mul(ctx, term, &b, R2) != P521_OK ||
         p521_point_add(ctx, Ri, R1, term) != P521_OK) {
         st = P521_ERR_BACKEND;
         goto cleanup;
@@ -713,26 +711,26 @@ p521_status_t p521_musig_partial_sig_verify(p521_ctx_t *ctx,
         goto cleanup;
     }
 
-    if (musig_keyagg_coef(ctx, a, keyagg->keyagg_list_hash,
+    if (musig_keyagg_coef(ctx, &a, keyagg->keyagg_list_hash,
                           keyagg->pk2, keyagg->has_pk2, pubkey) != P521_OK) {
         st = P521_ERR_BACKEND;
         goto cleanup;
     }
 
     /* coef = e * a * g * gacc mod n */
-    if (p521_scalar_mul(ctx, coef, e, a) != P521_OK ||
-        p521_scalar_mul(ctx, coef, coef, gacc) != P521_OK) {
+    if (p521_scalar_mul(ctx, &coef, &e, &a) != P521_OK ||
+        p521_scalar_mul(ctx, &coef, &coef, &gacc) != P521_OK) {
         st = P521_ERR_BACKEND;
         goto cleanup;
     }
-    if (session->Q[0] == 0x03U && p521_scalar_neg(ctx, coef, coef) != P521_OK) {
+    if (session->Q[0] == 0x03U && p521_scalar_neg(ctx, &coef, &coef) != P521_OK) {
         st = P521_ERR_BACKEND;
         goto cleanup;
     }
 
     /* Check s*G == Ri + coef*Pi */
-    if (p521_point_mul_gen(ctx, lhs, s) != P521_OK ||
-        p521_point_mul(ctx, term, coef, Pi) != P521_OK ||
+    if (p521_point_mul_gen(ctx, lhs, &s) != P521_OK ||
+        p521_point_mul(ctx, term, &coef, Pi) != P521_OK ||
         p521_point_add(ctx, rhs, Ri, term) != P521_OK) {
         st = P521_ERR_BACKEND;
         goto cleanup;
@@ -741,12 +739,12 @@ p521_status_t p521_musig_partial_sig_verify(p521_ctx_t *ctx,
     st = p521_point_equal(ctx, lhs, rhs) ? P521_OK : P521_ERR_VERIFY_FAILED;
 
 cleanup:
-    p521_scalar_free(s);
-    p521_scalar_free(b);
-    p521_scalar_free(e);
-    p521_scalar_free(a);
-    p521_scalar_free(gacc);
-    p521_scalar_free(coef);
+    p521_scalar_clear(&s);
+    p521_scalar_clear(&b);
+    p521_scalar_clear(&e);
+    p521_scalar_clear(&a);
+    p521_scalar_clear(&gacc);
+    p521_scalar_clear(&coef);
     p521_point_free(R1);
     p521_point_free(R2);
     p521_point_free(Ri);
@@ -767,15 +765,16 @@ p521_status_t p521_musig_partial_sig_agg(p521_ctx_t *ctx,
     }
 
     p521_status_t st = P521_ERR_BACKEND;
-    p521_scalar_t *acc  = p521_scalar_new();
-    p521_scalar_t *si   = p521_scalar_new();
-    p521_scalar_t *e    = p521_scalar_new();
-    p521_scalar_t *tacc = p521_scalar_new();
-    p521_scalar_t *tmp  = p521_scalar_new();
-    p521_point_t  *Q_even = p521_point_new(ctx);
-    p521_point_t  *R_chk  = p521_point_new(ctx);
+    p521_scalar_t acc, si, e, tacc, tmp;
+    memset(&acc, 0, sizeof(acc));
+    memset(&si, 0, sizeof(si));
+    memset(&e, 0, sizeof(e));
+    memset(&tacc, 0, sizeof(tacc));
+    memset(&tmp, 0, sizeof(tmp));
+    p521_point_t *Q_even = p521_point_new(ctx);
+    p521_point_t *R_chk  = p521_point_new(ctx);
 
-    if (!acc || !si || !e || !tacc || !tmp || !Q_even || !R_chk) {
+    if (!Q_even || !R_chk) {
         st = P521_ERR_ALLOC;
         goto cleanup;
     }
@@ -786,34 +785,34 @@ p521_status_t p521_musig_partial_sig_agg(p521_ctx_t *ctx,
         goto cleanup;
     }
 
-    if ((st = p521_scalar_from_u64(acc, 0)) != P521_OK ||
-        (st = p521_scalar_from_bytes(ctx, e, session->e)) != P521_OK ||
-        (st = p521_scalar_from_bytes(ctx, tacc, session->tacc)) != P521_OK) {
+    if ((st = p521_scalar_from_u64(&acc, 0)) != P521_OK ||
+        (st = p521_scalar_from_bytes(ctx, &e, session->e)) != P521_OK ||
+        (st = p521_scalar_from_bytes(ctx, &tacc, session->tacc)) != P521_OK) {
         goto cleanup;
     }
 
     for (size_t i = 0; i < n_sigs; ++i) {
         if (!partial_sigs[i]) { st = P521_ERR_INVALID_ARG; goto cleanup; }
-        st = p521_scalar_from_bytes(ctx, si, partial_sigs[i]);
+        st = p521_scalar_from_bytes(ctx, &si, partial_sigs[i]);
         if (st != P521_OK) goto cleanup;
-        st = p521_scalar_add(ctx, acc, acc, si);
+        st = p521_scalar_add(ctx, &acc, &acc, &si);
         if (st != P521_OK) goto cleanup;
     }
 
     /* Add tweak contribution: g * e * tacc mod n */
-    st = p521_scalar_mul(ctx, tmp, e, tacc);
+    st = p521_scalar_mul(ctx, &tmp, &e, &tacc);
     if (st != P521_OK) goto cleanup;
     if (session->Q[0] == 0x03U) {
-        st = p521_scalar_neg(ctx, tmp, tmp);
+        st = p521_scalar_neg(ctx, &tmp, &tmp);
         if (st != P521_OK) goto cleanup;
     }
-    st = p521_scalar_add(ctx, acc, acc, tmp);
+    st = p521_scalar_add(ctx, &acc, &acc, &tmp);
     if (st != P521_OK) goto cleanup;
 
     /* Verify final signature against session->Q_x and session->e before returning P521_OK */
     if (p521_point_from_xonly(ctx, Q_even, session->Q + 1) != P521_OK ||
-        p521_scalar_neg(ctx, tmp, e) != P521_OK ||
-        p521_point_mul_add(ctx, R_chk, acc, tmp, Q_even) != P521_OK) {
+        p521_scalar_neg(ctx, &tmp, &e) != P521_OK ||
+        p521_point_mul_add(ctx, R_chk, &acc, &tmp, Q_even) != P521_OK) {
         st = P521_ERR_VERIFY_FAILED;
         goto cleanup;
     }
@@ -828,7 +827,7 @@ p521_status_t p521_musig_partial_sig_agg(p521_ctx_t *ctx,
     }
 
     memcpy(sig, session->R_x, P521_XONLY_PUBKEY_SIZE);
-    st = p521_scalar_to_bytes(ctx, sig + P521_XONLY_PUBKEY_SIZE, acc);
+    st = p521_scalar_to_bytes(ctx, sig + P521_XONLY_PUBKEY_SIZE, &acc);
 
 cleanup:
     if (st != P521_OK) {
@@ -836,10 +835,10 @@ cleanup:
     }
     p521_point_free(Q_even);
     p521_point_free(R_chk);
-    p521_scalar_free(acc);
-    p521_scalar_free(si);
-    p521_scalar_free(e);
-    p521_scalar_free(tacc);
-    p521_scalar_free(tmp);
+    p521_scalar_clear(&acc);
+    p521_scalar_clear(&si);
+    p521_scalar_clear(&e);
+    p521_scalar_clear(&tacc);
+    p521_scalar_clear(&tmp);
     return st;
 }

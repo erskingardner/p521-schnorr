@@ -25,6 +25,7 @@ endif()
 
 set(P521_SOURCES
     src/backend_openssl.c
+    src/scalar.c
     src/hash.c
     src/schnorr.c
     src/tweak.c

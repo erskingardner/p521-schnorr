@@ -12,7 +12,9 @@
 
 #define P521_WIDE_SCALAR_SIZE 98 /* 784 bits -> reduced mod n with bias < 2^-263 */
 
-typedef struct p521_scalar p521_scalar_t;
+typedef struct p521_scalar {
+    uint64_t d[9];
+} p521_scalar_t;
 typedef struct p521_point  p521_point_t;
 
 /* --- Context --- */
@@ -32,9 +34,8 @@ void              p521_backend_shake256_free(p521_shake_ctx_t *s);
 p521_status_t     p521_backend_shake256_update(p521_shake_ctx_t *s, const uint8_t *data, size_t len);
 p521_status_t     p521_backend_shake256_final(p521_shake_ctx_t *s, uint8_t *out, size_t out_len);
 
-/* --- Scalar Operations (mod n) --- */
-p521_scalar_t *p521_scalar_new(void);
-void           p521_scalar_free(p521_scalar_t *s);
+/* --- Scalar Operations (mod n, constant-time stack-allocated in src/scalar.c) --- */
+void           p521_scalar_clear(p521_scalar_t *s);
 
 /** Set scalar from canonical 66-byte big-endian in [0, n-1]. Rejects >= n. */
 p521_status_t  p521_scalar_from_bytes(p521_ctx_t *ctx, p521_scalar_t *out,

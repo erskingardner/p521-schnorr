@@ -36,6 +36,26 @@ static void test_keys_and_points(p521_ctx_t *ctx) {
     memset(all_ff, 0xFF, sizeof(all_ff));
     CHECK(p521_seckey_verify(ctx, all_ff) == P521_ERR_INVALID_KEY);
 
+    /* Exact group order n must be rejected; n - 1 must be accepted and invert/wrap cleanly */
+    uint8_t exact_n[P521_SCALAR_SIZE];
+    uint8_t n_minus_1[P521_SCALAR_SIZE];
+    uint8_t one_s[P521_SCALAR_SIZE] = {0};
+    one_s[P521_SCALAR_SIZE - 1] = 1;
+    hex_to_bytes(exact_n, sizeof(exact_n),
+        "01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa"
+        "51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386409");
+    memcpy(n_minus_1, exact_n, sizeof(n_minus_1));
+    n_minus_1[P521_SCALAR_SIZE - 1] = 0x08;
+    CHECK(p521_seckey_verify(ctx, exact_n) == P521_ERR_INVALID_KEY);
+    CHECK(p521_seckey_verify(ctx, n_minus_1) == P521_OK);
+    uint8_t wrap_out[P521_SCALAR_SIZE];
+    /* (n - 1) + 1 == 0 mod n -> invalid secret key */
+    CHECK(p521_seckey_tweak_add(ctx, wrap_out, n_minus_1, one_s) == P521_ERR_INVALID_KEY);
+    /* (n - 1) + (n - 1) == n - 2 mod n -> valid secret key */
+    CHECK(p521_seckey_tweak_add(ctx, wrap_out, n_minus_1, n_minus_1) == P521_OK);
+    CHECK(wrap_out[P521_SCALAR_SIZE - 1] == 0x07);
+    CHECK(memcmp(wrap_out, n_minus_1, P521_SCALAR_SIZE - 1) == 0);
+
     uint8_t sk[P521_SCALAR_SIZE];
     uint8_t pk[P521_PUBKEY_SIZE];
     uint8_t xpk[P521_XONLY_PUBKEY_SIZE];
