@@ -10,12 +10,12 @@ permissions:
 
 jobs:
   python-reference:
-    name: Pure-Python Reference & KATs
+    name: Pure-Python Reference & KAT Sync
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Run pure-Python reference vector self-check
-        run: python3 scripts/ref_p521_schnorr.py
+      - name: Run pure-Python reference self-check & verify C test vectors match
+        run: python3 scripts/ref_p521_schnorr.py --verify-c-tests
 
   linux:
     name: Linux (${{ matrix.name }})
@@ -26,19 +26,29 @@ jobs:
         include:
           - name: gcc-release
             cc: gcc
-            cmake_args: -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS="-Werror"
+            cflags: -Werror
+            ldflags: ""
+            cmake_args: -DCMAKE_BUILD_TYPE=Release
           - name: clang-release
             cc: clang
-            cmake_args: -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS="-Werror"
+            cflags: -Werror
+            ldflags: ""
+            cmake_args: -DCMAKE_BUILD_TYPE=Release
           - name: gcc-asan-ubsan
             cc: gcc
-            cmake_args: -DP521_ENABLE_SANITIZERS=ON -DCMAKE_C_FLAGS="-Werror"
+            cflags: -Werror
+            ldflags: ""
+            cmake_args: -DP521_ENABLE_SANITIZERS=ON
           - name: gcc-portable-32bit-scalar-asan
             cc: gcc
-            cmake_args: -DP521_ENABLE_SANITIZERS=ON -DCMAKE_C_FLAGS="-Werror -DP521_FORCE_PORTABLE_SCALAR"
+            cflags: -Werror -DP521_FORCE_PORTABLE_SCALAR
+            ldflags: ""
+            cmake_args: -DP521_ENABLE_SANITIZERS=ON
           - name: gcc-tsan
             cc: gcc
-            cmake_args: -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_C_FLAGS="-fsanitize=thread -Werror" -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread"
+            cflags: -fsanitize=thread -Werror
+            ldflags: -fsanitize=thread
+            cmake_args: -DCMAKE_BUILD_TYPE=RelWithDebInfo
     steps:
       - uses: actions/checkout@v4
       - name: Install build dependencies
@@ -48,6 +58,8 @@ jobs:
       - name: Configure
         env:
           CC: ${{ matrix.cc }}
+          CFLAGS: ${{ matrix.cflags }}
+          LDFLAGS: ${{ matrix.ldflags }}
         run: cmake -S . -B build ${{ matrix.cmake_args }}
       - name: Build
         run: cmake --build build -j
@@ -72,16 +84,17 @@ jobs:
       - name: Configure & build fuzzer
         env:
           CC: clang
+          CFLAGS: -Werror
         run: |
-          cmake -S . -B build -DP521_BUILD_FUZZERS=ON -DP521_ENABLE_SANITIZERS=ON -DCMAKE_C_FLAGS="-Werror"
+          cmake -S . -B build -DP521_BUILD_FUZZERS=ON -DP521_ENABLE_SANITIZERS=ON
           cmake --build build -j
-      - name: Run unit tests & fuzzer smoke run
+      - name: Run unit tests & fuzzer smoke run with seed corpus
         env:
           ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
         run: |
           ctest --test-dir build --output-on-failure
-          ./build/fuzz_p521_verify -runs=2500 -max_len=256
+          ./build/fuzz_p521_verify tests/fuzz_corpus -runs=2500 -max_len=256
 
   macos:
     name: macOS (AppleClang Release)
@@ -89,10 +102,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Configure & build
+        env:
+          CFLAGS: -Werror
         run: |
           OPENSSL_PREFIX="$(brew --prefix openssl@3)"
           PKG_CONFIG_PATH="${OPENSSL_PREFIX}/lib/pkgconfig" \
-            cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS="-Werror" -DOPENSSL_ROOT_DIR="${OPENSSL_PREFIX}"
+            cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOPENSSL_ROOT_DIR="${OPENSSL_PREFIX}"
           cmake --build build -j
       - name: Test
         run: ctest --test-dir build --output-on-failure

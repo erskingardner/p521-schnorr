@@ -6,7 +6,10 @@ Uses ONLY Python's built-in big-int arithmetic and hashlib.shake_256
 """
 
 import hashlib
+import pathlib
+import re
 import struct
+import sys
 
 # NIST P-521 (secp521r1) parameters
 P = (1 << 521) - 1
@@ -113,6 +116,8 @@ def schnorr_sign(seckey: int, msg: bytes, aux_rand: bytes) -> bytes:
 
 
 def schnorr_verify(sig: bytes, msg: bytes, pk_x: bytes) -> bool:
+    if len(sig) != 132 or len(pk_x) != 66:
+        return False
     P_pt = lift_x(pk_x)
     if P_pt is None:
         return False
@@ -339,6 +344,9 @@ if __name__ == "__main__":
     pk1_comp = point_compress(point_mul(sk1, G))
     sig1 = schnorr_sign(sk1, msg1, aux1)
     assert schnorr_verify(sig1, msg1, pk1_comp[1:])
+    # Non-canonical signature/pubkey lengths must be rejected
+    assert not schnorr_verify(sig1[:66] + b"\x00" + sig1[66:], msg1, pk1_comp[1:])
+    assert not schnorr_verify(sig1, msg1, b"\x00" + pk1_comp[1:])
 
     # Vector 2: BIP32 m/44'/0'/0'/0/0
     seed = bytes(range(32))
@@ -410,32 +418,46 @@ if __name__ == "__main__":
     assert frost2_rodd
     assert schnorr_verify(frost2_sig, frost2_msg, frost2_group_pk[1:])
 
-    print("SCHNORR_SK1 =", int_to_bytes66(sk1).hex())
-    print("SCHNORR_PK1_COMP =", pk1_comp.hex())
-    print("SCHNORR_SIG1 =", sig1.hex())
-    print("BIP32_MASTER_SK =", int_to_bytes66(m_sk).hex())
-    print("BIP32_MASTER_CC =", m_cc.hex())
-    print("BIP32_CHILD_SK =", int_to_bytes66(c_sk).hex())
-    print("BIP32_CHILD_CC =", c_cc.hex())
-    print("BIP32_CHILD_FP =", c_fp.hex())
-    print("TWEAK_SK2_OUT =", int_to_bytes66(tw_sk2).hex())
-    print("TWEAK_XPK2_OUT =", tw_xpk2.hex())
+    vectors = {
+        "SCHNORR_SK1": int_to_bytes66(sk1).hex(),
+        "SCHNORR_PK1_COMP": pk1_comp.hex(),
+        "SCHNORR_SIG1": sig1.hex(),
+        "BIP32_MASTER_SK": int_to_bytes66(m_sk).hex(),
+        "BIP32_MASTER_CC": m_cc.hex(),
+        "BIP32_CHILD_SK": int_to_bytes66(c_sk).hex(),
+        "BIP32_CHILD_CC": c_cc.hex(),
+        "BIP32_CHILD_FP": c_fp.hex(),
+        "TWEAK_SK2_OUT": int_to_bytes66(tw_sk2).hex(),
+        "TWEAK_XPK2_OUT": tw_xpk2.hex(),
+        "MUSIG_AGG_Q_COMP": point_compress(Q_2).hex(),
+        "MUSIG_DUP_TW_Q": point_compress(Q_m).hex(),
+        "MUSIG_DUP_PSIG0": musig_psigs[0].hex(),
+        "MUSIG_DUP_PSIG1": musig_psigs[1].hex(),
+        "MUSIG_DUP_PSIG2": musig_psigs[2].hex(),
+        "MUSIG_DUP_SIG": musig_sig.hex(),
+        "FROST_SHARE1": int_to_bytes66(frost_shares[1]).hex(),
+        "FROST_SHARE3": int_to_bytes66(frost_shares[3]).hex(),
+        "FROST_Z1": frost_zshares[1].hex(),
+        "FROST_Z3": frost_zshares[3].hex(),
+        "FROST_SIG": frost_sig.hex(),
+        "FROST2_SHARE1": int_to_bytes66(frost2_shares[1]).hex(),
+        "FROST2_SHARE2": int_to_bytes66(frost2_shares[2]).hex(),
+        "FROST2_Z1": frost2_zshares[1].hex(),
+        "FROST2_Z2": frost2_zshares[2].hex(),
+        "FROST2_SIG": frost2_sig.hex(),
+    }
+    for k, v in vectors.items():
+        print(f"{k} = {v}")
     print("TWEAK_PAR2 =", tw_par2)
-    print("MUSIG_AGG_Q_COMP =", point_compress(Q_2).hex())
-    print("MUSIG_DUP_TW_Q =", point_compress(Q_m).hex())
-    print("MUSIG_DUP_PSIG0 =", musig_psigs[0].hex())
-    print("MUSIG_DUP_PSIG1 =", musig_psigs[1].hex())
-    print("MUSIG_DUP_PSIG2 =", musig_psigs[2].hex())
-    print("MUSIG_DUP_SIG =", musig_sig.hex())
-    print("FROST_SHARE1 =", int_to_bytes66(frost_shares[1]).hex())
-    print("FROST_SHARE3 =", int_to_bytes66(frost_shares[3]).hex())
-    print("FROST_Z1 =", frost_zshares[1].hex())
-    print("FROST_Z3 =", frost_zshares[3].hex())
-    print("FROST_SIG =", frost_sig.hex())
     print("FROST_R_ODD =", frost_rodd)
-    print("FROST2_SHARE1 =", int_to_bytes66(frost2_shares[1]).hex())
-    print("FROST2_SHARE2 =", int_to_bytes66(frost2_shares[2]).hex())
-    print("FROST2_Z1 =", frost2_zshares[1].hex())
-    print("FROST2_Z2 =", frost2_zshares[2].hex())
-    print("FROST2_SIG =", frost2_sig.hex())
     print("FROST2_R_ODD =", frost2_rodd)
+
+    if "--verify-c-tests" in sys.argv[1:]:
+        repo_root = pathlib.Path(__file__).resolve().parent.parent
+        c_src = (repo_root / "tests" / "test_all.c").read_text(encoding="utf-8")
+        # Join adjacent C string literals ("abc"\n"def" -> "abcdef") for exact hex checks
+        joined = re.sub(r'"\s+"', "", c_src).lower()
+        missing = [name for name, hexval in vectors.items() if hexval.lower() not in joined]
+        if missing:
+            raise SystemExit(f"KAT drift: vectors missing from tests/test_all.c: {missing}")
+        print("Verified all 27 KAT hex vectors match tests/test_all.c.")

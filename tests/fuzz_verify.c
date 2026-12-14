@@ -38,8 +38,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         size_t lens[2]         = { msg_len, msg_len };
         const uint8_t *pks[2]  = { pk, pk };
         p521_status_t sb = p521_schnorr_batch_verify(ctx, 2, sigs, msgs, lens, pks);
-        /* Single valid => 2x identical batch must also be valid */
-        if (s1 == P521_OK && sb != P521_OK) {
+        /*
+         * For 2 identical (sig, msg, pk) tuples, batch weight (1 + a_1) is in
+         * [2, 2^256] != 0 (mod n), so single verify and batch verify MUST agree
+         * in BOTH directions (no false rejection AND no false acceptance).
+         */
+        if ((s1 == P521_OK) != (sb == P521_OK)) {
             __builtin_trap();
         }
     }

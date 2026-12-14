@@ -36,6 +36,72 @@ static void hex_to_bytes(uint8_t *out, size_t out_len, const char *hex) {
  * 1. Key & Point Validation Tests
  * ============================================================================ */
 
+static void test_msm_window(p521_ctx_t *ctx, size_t n_terms) {
+    enum { POOL = 16 };
+    p521_scalar_t base_c[POOL];
+    p521_point_t *base_P[POOL];
+    for (size_t j = 0; j < POOL; ++j) {
+        CHECK(p521_scalar_random(ctx, &base_c[j]) == P521_OK);
+        base_P[j] = p521_point_new(ctx);
+        CHECK(base_P[j] != NULL);
+        CHECK(p521_point_mul_gen(ctx, base_P[j], &base_c[j]) == P521_OK);
+    }
+
+    p521_scalar_t *scalars = calloc(n_terms, sizeof(*scalars));
+    p521_point_t **points  = calloc(n_terms, sizeof(*points));
+    CHECK(scalars && points);
+
+    p521_scalar_t g_s, total_s, prod;
+    CHECK(p521_scalar_random(ctx, &g_s) == P521_OK);
+    total_s = g_s;
+
+    uint8_t n_minus_1_bytes[P521_SCALAR_SIZE];
+    hex_to_bytes(n_minus_1_bytes, sizeof(n_minus_1_bytes),
+        "01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa"
+        "51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386408");
+
+    for (size_t i = 0; i < n_terms; ++i) {
+        size_t pool_idx = i % POOL;
+        points[i] = base_P[pool_idx];
+        if (i == 0) {
+            /* Exercise n - 1 (top signed-digit carry propagation) */
+            CHECK(p521_scalar_from_bytes(ctx, &scalars[i], n_minus_1_bytes) == P521_OK);
+        } else if (i == 1) {
+            /* Short 32-bit scalar */
+            CHECK(p521_scalar_from_u64(&scalars[i], 0xDEADBEEFULL) == P521_OK);
+        } else if (i == 2) {
+            /* Zero scalar term */
+            CHECK(p521_scalar_from_u64(&scalars[i], 0) == P521_OK);
+        } else {
+            /* Deterministic pseudo-random 521-bit scalars via SHAKE256 */
+            uint8_t idx_be[4] = {
+                (uint8_t)(i >> 24), (uint8_t)(i >> 16), (uint8_t)(i >> 8), (uint8_t)i
+            };
+            uint8_t wide[P521_WIDE_SCALAR_SIZE];
+            CHECK(p521_tagged_hash("P521/Custom/msm_test", idx_be, 4, wide, sizeof(wide)) == P521_OK);
+            CHECK(p521_scalar_from_wide_bytes(ctx, &scalars[i], wide, sizeof(wide)) == P521_OK);
+        }
+        CHECK(p521_scalar_mul(ctx, &prod, &scalars[i], &base_c[pool_idx]) == P521_OK);
+        CHECK(p521_scalar_add(ctx, &total_s, &total_s, &prod) == P521_OK);
+    }
+
+    p521_point_t *msm_res = p521_point_new(ctx);
+    p521_point_t *exp_res = p521_point_new(ctx);
+    CHECK(msm_res && exp_res);
+    CHECK(p521_point_msm(ctx, msm_res, &g_s, n_terms, scalars, points) == P521_OK);
+    CHECK(p521_point_mul_gen(ctx, exp_res, &total_s) == P521_OK);
+    CHECK(p521_point_equal(ctx, msm_res, exp_res) == 1);
+
+    p521_point_free(msm_res);
+    p521_point_free(exp_res);
+    free(scalars);
+    free(points);
+    for (size_t j = 0; j < POOL; ++j) {
+        p521_point_free(base_P[j]);
+        p521_scalar_clear(&base_c[j]);
+    }
+}
+
 static void verify_tagged_hash_against_raw_shake(const char *tag) {
     static const uint8_t sample_msg[] = "domain-tag-consistency-probe";
     uint8_t th[P521_HASH_SIZE];
@@ -171,6 +237,120 @@ static void test_keys_and_points(p521_ctx_t *ctx) {
     }
     CHECK(saw_non_residue == 1);
     CHECK(ERR_peek_error() == 0);
+
+    /* Pre-existing caller errors on OpenSSL's queue must be preserved undisturbed */
+    ERR_new();
+    ERR_set_debug("caller_app.c", 42, "caller_fn");
+    ERR_set_error(ERR_LIB_USER, 777, NULL);
+    unsigned long sentinel_err = ERR_peek_error();
+    CHECK(sentinel_err != 0);
+    CHECK(p521_xonly_pubkey_verify(ctx, non_curve_x) == P521_ERR_INVALID_POINT);
+    CHECK(p521_pubkey_verify(ctx, pk) == P521_OK);
+    CHECK(ERR_peek_error() == sentinel_err);
+    CHECK(ERR_peek_last_error() == sentinel_err);
+    ERR_clear_error();
+
+    /* Direct scalar aliasing, inversion, >144-byte wide reduction, & 521-bit blinding buckets */
+    {
+        p521_scalar_t a, b, inv_a, one_sc, zero_sc, nm1_sc;
+        CHECK(p521_scalar_from_u64(&zero_sc, 0) == P521_OK);
+        CHECK(p521_scalar_from_u64(&one_sc, 1) == P521_OK);
+        CHECK(p521_scalar_from_bytes(ctx, &nm1_sc, n_minus_1) == P521_OK);
+
+        /* 0^-1 must fail; 1^-1 == 1; (n-1)^-1 == n-1 (in-place aliased) */
+        CHECK(p521_scalar_inv(ctx, &inv_a, &zero_sc) == P521_ERR_INVALID_SCALAR);
+        inv_a = one_sc;
+        CHECK(p521_scalar_inv(ctx, &inv_a, &inv_a) == P521_OK);
+        CHECK(p521_scalar_is_one(&inv_a) == 1);
+        inv_a = nm1_sc;
+        CHECK(p521_scalar_inv(ctx, &inv_a, &inv_a) == P521_OK);
+        uint8_t inv_nm1_bytes[P521_SCALAR_SIZE];
+        CHECK(p521_scalar_to_bytes(ctx, inv_nm1_bytes, &inv_a) == P521_OK);
+        CHECK(memcmp(inv_nm1_bytes, n_minus_1, P521_SCALAR_SIZE) == 0);
+
+        /* In-place aliasing for add, sub, mul, neg, inv */
+        CHECK(p521_scalar_random(ctx, &a) == P521_OK);
+        b = a;
+        CHECK(p521_scalar_add(ctx, &a, &a, &a) == P521_OK); /* a = 2b */
+        CHECK(p521_scalar_sub(ctx, &a, &a, &b) == P521_OK); /* a = b */
+        inv_a = a;
+        CHECK(p521_scalar_inv(ctx, &inv_a, &inv_a) == P521_OK);
+        CHECK(p521_scalar_mul(ctx, &inv_a, &inv_a, &a) == P521_OK);
+        CHECK(p521_scalar_is_one(&inv_a) == 1);
+        CHECK(p521_scalar_mul(ctx, &a, &a, &a) == P521_OK); /* a = b^2 */
+        p521_scalar_t b_sq;
+        CHECK(p521_scalar_mul(ctx, &b_sq, &b, &b) == P521_OK);
+        CHECK(p521_scalar_sub(ctx, &a, &a, &b_sq) == P521_OK);
+        CHECK(p521_scalar_is_zero(&a) == 1);
+        a = b;
+        CHECK(p521_scalar_neg(ctx, &a, &a) == P521_OK);
+        CHECK(p521_scalar_add(ctx, &a, &a, &b) == P521_OK);
+        CHECK(p521_scalar_is_zero(&a) == 1);
+
+        /* >144-byte wide reduction: 200-byte input vs Horner byte accumulation mod n */
+        uint8_t wide200[200];
+        for (size_t i = 0; i < sizeof(wide200); ++i) {
+            wide200[i] = (uint8_t)((i * 73U + 19U) & 0xFFU);
+        }
+        p521_scalar_t w_fast, w_ref, base256, byte_sc;
+        CHECK(p521_scalar_from_wide_bytes(ctx, &w_fast, wide200, sizeof(wide200)) == P521_OK);
+        CHECK(p521_scalar_from_u64(&w_ref, 0) == P521_OK);
+        CHECK(p521_scalar_from_u64(&base256, 256) == P521_OK);
+        for (size_t i = 0; i < sizeof(wide200); ++i) {
+            CHECK(p521_scalar_mul(ctx, &w_ref, &w_ref, &base256) == P521_OK);
+            CHECK(p521_scalar_from_u64(&byte_sc, wide200[i]) == P521_OK);
+            CHECK(p521_scalar_add(ctx, &w_ref, &w_ref, &byte_sc) == P521_OK);
+        }
+        CHECK(p521_scalar_sub(ctx, &w_ref, &w_ref, &w_fast) == P521_OK);
+        CHECK(p521_scalar_is_zero(&w_ref) == 1);
+
+        /* 521-bit fixed-MSB blinding buckets (top2 = 0, 1, 2, 3) for mul_gen & mul */
+        p521_scalar_t three_sc, k_sc, prod_sc;
+        CHECK(p521_scalar_from_u64(&three_sc, 3) == P521_OK);
+        p521_point_t *P3 = p521_point_new(ctx);
+        p521_point_t *R_gen = p521_point_new(ctx);
+        p521_point_t *R_pt1 = p521_point_new(ctx);
+        p521_point_t *R_pt2 = p521_point_new(ctx);
+        CHECK(P3 && R_gen && R_pt1 && R_pt2);
+        CHECK(p521_point_mul_gen(ctx, P3, &three_sc) == P521_OK);
+
+        static const uint64_t BUCKET_D8[6] = {
+            0x000ULL, /* k = 0 / 1 (top2 == 0) */
+            0x040ULL, /* 2^518 (top2 == 0) */
+            0x080ULL, /* 2^519 (top2 == 1) */
+            0x100ULL, /* 2^520 (top2 == 2) */
+            0x180ULL, /* 2^520 + 2^519 (top2 == 3) */
+            0x1FFULL  /* n - 1 (top2 == 3) */
+        };
+        for (size_t bi = 0; bi < 6; ++bi) {
+            if (bi == 0) {
+                CHECK(p521_scalar_from_u64(&k_sc, 0) == P521_OK);
+                CHECK(p521_point_mul_gen(ctx, R_gen, &k_sc) == P521_OK);
+                CHECK(p521_point_is_infinity(ctx, R_gen) == 1);
+                CHECK(p521_point_mul(ctx, R_pt1, &k_sc, P3) == P521_OK);
+                CHECK(p521_point_is_infinity(ctx, R_pt1) == 1);
+                CHECK(p521_scalar_from_u64(&k_sc, 1) == P521_OK);
+            } else if (bi == 5) {
+                k_sc = nm1_sc;
+            } else {
+                memset(&k_sc, 0, sizeof(k_sc));
+                k_sc.d[0] = 5ULL;
+                k_sc.d[8] = BUCKET_D8[bi];
+            }
+            CHECK(p521_point_mul(ctx, R_pt1, &k_sc, P3) == P521_OK);
+            CHECK(p521_scalar_mul(ctx, &prod_sc, &k_sc, &three_sc) == P521_OK);
+            CHECK(p521_point_mul_gen(ctx, R_pt2, &prod_sc) == P521_OK);
+            CHECK(p521_point_equal(ctx, R_pt1, R_pt2) == 1);
+        }
+        p521_point_free(P3);
+        p521_point_free(R_gen);
+        p521_point_free(R_pt1);
+        p521_point_free(R_pt2);
+    }
+
+    /* Direct Pippenger MSM tests for window sizes w = 6 (100 terms) and w = 7 (520 terms) */
+    test_msm_window(ctx, 100);
+    test_msm_window(ctx, 520);
 }
 
 /* ============================================================================
@@ -230,6 +410,38 @@ static void test_schnorr(p521_ctx_t *ctx) {
     CHECK(p521_schnorr_sign_keypair(ctx, sig2_b, msg1, msg1_len, &kp2_odd, aux1) == P521_OK);
     CHECK(memcmp(sig2_a, sig2_b, P521_SIG_SIZE) == 0);
     CHECK(p521_schnorr_verify(ctx, sig2_b, msg1, msg1_len, kp2_odd.pubkey + 1) == P521_OK);
+
+    /* Corrupted / mismatched p521_keypair_t must be rejected by sign_keypair & tweak_add */
+    {
+        uint8_t bad_sig[P521_SIG_SIZE];
+        uint8_t zero_tw[P521_SCALAR_SIZE] = {0};
+
+        /* 1. Secret sk1 paired with sk2_odd's public key -> must fail with INVALID_KEY */
+        p521_keypair_t mismatch_kp;
+        CHECK(p521_keypair_create(ctx, &mismatch_kp, sk1) == P521_OK);
+        memcpy(mismatch_kp.pubkey, kp2_odd.pubkey, P521_PUBKEY_SIZE);
+        CHECK(p521_schnorr_sign_keypair(ctx, bad_sig, msg1, msg1_len, &mismatch_kp, aux1) == P521_ERR_INVALID_KEY);
+        /* Even a zero tweak on a mismatched keypair must fail and wipe keypair */
+        CHECK(p521_keypair_xonly_tweak_add(ctx, &mismatch_kp, zero_tw) == P521_ERR_INVALID_KEY);
+
+        /* 2. Flipped parity byte (0x03 -> 0x02) on kp2_odd -> must fail with INVALID_KEY */
+        p521_keypair_t bad_par_kp = kp2_odd;
+        bad_par_kp.pubkey[0] = 0x02U;
+        CHECK(p521_schnorr_sign_keypair(ctx, bad_sig, msg1, msg1_len, &bad_par_kp, aux1) == P521_ERR_INVALID_KEY);
+        CHECK(p521_keypair_xonly_tweak_add(ctx, &bad_par_kp, zero_tw) == P521_ERR_INVALID_KEY);
+
+        /* 3. Canonical off-curve x coordinate in keypair.pubkey -> must fail with INVALID_KEY */
+        p521_keypair_t off_curve_kp = kp2_odd;
+        memset(off_curve_kp.pubkey + 1, 0, P521_XONLY_PUBKEY_SIZE);
+        for (uint8_t cand = 1; cand < 32; ++cand) {
+            off_curve_kp.pubkey[P521_PUBKEY_SIZE - 1] = cand;
+            if (p521_pubkey_verify(ctx, off_curve_kp.pubkey) == P521_ERR_INVALID_POINT) {
+                break;
+            }
+        }
+        CHECK(p521_schnorr_sign_keypair(ctx, bad_sig, msg1, msg1_len, &off_curve_kp, aux1) == P521_ERR_INVALID_KEY);
+        p521_memzero(&off_curve_kp, sizeof(off_curve_kp));
+    }
     p521_memzero(&kp2_odd, sizeof(kp2_odd));
 
     /* Bit flips must fail */
@@ -902,6 +1114,20 @@ static void test_frost(p521_ctx_t *ctx) {
                                 sign_comms, 2, (const uint8_t *)"tampered", 8) == P521_ERR_VERIFY_FAILED);
     CHECK(sn_a.magic == 0);
     p521_memzero(&sn_b, sizeof(sn_b));
+
+    /* Corrupted public_share in key_share must be caught by frost_sign_share self-verify */
+    {
+        p521_frost_key_share_t bad_ks = dkg_shares[0];
+        memcpy(bad_ks.public_share, dkg_shares[1].public_share, P521_PUBKEY_SIZE);
+        p521_frost_secnonce_t sn0, sn1;
+        p521_frost_commitment_t sc[2];
+        CHECK(p521_frost_nonce_gen(ctx, &sn0, &sc[0], &bad_ks, NULL) == P521_OK);
+        CHECK(p521_frost_nonce_gen(ctx, &sn1, &sc[1], &dkg_shares[1], NULL) == P521_OK);
+        CHECK(p521_frost_sign_share(ctx, &bad_sig_sh, &sn0, &bad_ks,
+                                    sc, 2, (const uint8_t *)"selfcheck", 9) == P521_ERR_VERIFY_FAILED);
+        p521_memzero(&sn1, sizeof(sn1));
+        p521_memzero(&bad_ks, sizeof(bad_ks));
+    }
 
     /* Out-of-range max_signers (including UINT32_MAX) must reject without overflow */
     CHECK(p521_frost_keygen_dealer(ctx, 2, UINT32_MAX, NULL, shares, NULL) == P521_ERR_INVALID_ARG);
