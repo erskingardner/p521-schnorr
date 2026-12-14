@@ -1,4 +1,5 @@
 #include "p521_schnorr.h"
+#include "backend.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -9,6 +10,9 @@
 #if defined(P521_HAVE_THREADS) && (defined(__unix__) || defined(__APPLE__))
 #include <pthread.h>
 #define P521_RUN_PTHREAD_TEST 1
+#define TOTAL_SUITES 7
+#else
+#define TOTAL_SUITES 6
 #endif
 
 #define CHECK(cond)                                                              \
@@ -32,8 +36,54 @@ static void hex_to_bytes(uint8_t *out, size_t out_len, const char *hex) {
  * 1. Key & Point Validation Tests
  * ============================================================================ */
 
+static void verify_tagged_hash_against_raw_shake(const char *tag) {
+    static const uint8_t sample_msg[] = "domain-tag-consistency-probe";
+    uint8_t th[P521_HASH_SIZE];
+    uint8_t expected[P521_HASH_SIZE];
+    uint8_t actual[P521_HASH_SIZE];
+
+    p521_shake_ctx_t *s1 = p521_backend_shake256_new();
+    CHECK(s1 != NULL);
+    CHECK(p521_backend_shake256_update(s1, (const uint8_t *)tag, strlen(tag)) == P521_OK);
+    CHECK(p521_backend_shake256_final(s1, th, sizeof(th)) == P521_OK);
+    p521_backend_shake256_free(s1);
+
+    p521_shake_ctx_t *s2 = p521_backend_shake256_new();
+    CHECK(s2 != NULL);
+    CHECK(p521_backend_shake256_update(s2, th, sizeof(th)) == P521_OK);
+    CHECK(p521_backend_shake256_update(s2, th, sizeof(th)) == P521_OK);
+    CHECK(p521_backend_shake256_update(s2, sample_msg, sizeof(sample_msg) - 1) == P521_OK);
+    CHECK(p521_backend_shake256_final(s2, expected, sizeof(expected)) == P521_OK);
+    p521_backend_shake256_free(s2);
+
+    CHECK(p521_tagged_hash(tag, sample_msg, sizeof(sample_msg) - 1, actual, sizeof(actual)) == P521_OK);
+    CHECK(memcmp(expected, actual, sizeof(expected)) == 0);
+}
+
 static void test_keys_and_points(p521_ctx_t *ctx) {
-    printf("[1/6] Testing key and point validation...\n");
+    printf("[1/%d] Testing key, keypair, point, and domain-tag validation...\n", TOTAL_SUITES);
+
+    /* Verify all 14 precomputed domain tags + dynamic fallback match raw SHAKE256 */
+    static const char *const ALL_TAGS[] = {
+        "P521/BIP340/aux",
+        "P521/BIP340/nonce",
+        "P521/BIP340/challenge",
+        "P521/KeyAgg list",
+        "P521/KeyAgg coefficient",
+        "P521/MuSig/aux",
+        "P521/MuSig/nonce",
+        "P521/MuSig/noncecoef",
+        "P521/FROST/nonce",
+        "P521/FROST/rho",
+        "P521/FROST/dkg_pop",
+        "P521/BIP32/master",
+        "P521/BIP32/child",
+        "P521/BIP32/fingerprint",
+        "P521/Custom/dynamic_fallback",
+    };
+    for (size_t i = 0; i < sizeof(ALL_TAGS) / sizeof(ALL_TAGS[0]); ++i) {
+        verify_tagged_hash_against_raw_shake(ALL_TAGS[i]);
+    }
 
     uint8_t zero[P521_SCALAR_SIZE] = {0};
     CHECK(p521_seckey_verify(ctx, zero) == P521_ERR_INVALID_KEY);
@@ -76,6 +126,23 @@ static void test_keys_and_points(p521_ctx_t *ctx) {
     CHECK(parity == (pk[0] == 0x03 ? 1 : 0));
     CHECK(memcmp(xpk, pk + 1, P521_XONLY_PUBKEY_SIZE) == 0);
 
+    /* Keypair helpers */
+    p521_keypair_t kp;
+    uint8_t kp_pk[P521_PUBKEY_SIZE], kp_xpk[P521_XONLY_PUBKEY_SIZE], kp_sk[P521_SCALAR_SIZE];
+    int kp_parity = -1;
+    CHECK(p521_keypair_create(ctx, &kp, zero) == P521_ERR_INVALID_KEY);
+    CHECK(p521_keypair_create(ctx, &kp, exact_n) == P521_ERR_INVALID_KEY);
+    CHECK(p521_keypair_create(ctx, &kp, sk) == P521_OK);
+    CHECK(p521_keypair_pub(ctx, kp_pk, &kp) == P521_OK);
+    CHECK(p521_keypair_xonly_pub(ctx, kp_xpk, &kp_parity, &kp) == P521_OK);
+    CHECK(p521_keypair_sec(ctx, kp_sk, &kp) == P521_OK);
+    CHECK(memcmp(kp_pk, pk, P521_PUBKEY_SIZE) == 0);
+    CHECK(memcmp(kp_xpk, xpk, P521_XONLY_PUBKEY_SIZE) == 0);
+    CHECK(kp_parity == parity);
+    CHECK(memcmp(kp_sk, sk, P521_SCALAR_SIZE) == 0);
+    p521_memzero(&kp, sizeof(kp));
+    p521_memzero(kp_sk, sizeof(kp_sk));
+
     /* Invalid compressed prefix */
     uint8_t bad_pk[P521_PUBKEY_SIZE];
     memcpy(bad_pk, pk, sizeof(bad_pk));
@@ -111,7 +178,7 @@ static void test_keys_and_points(p521_ctx_t *ctx) {
  * ============================================================================ */
 
 static void test_schnorr(p521_ctx_t *ctx) {
-    printf("[2/6] Testing BIP340-style P-521 Schnorr & batch verify...\n");
+    printf("[2/%d] Testing BIP340-style P-521 Schnorr, keypair signing & batch verify...\n", TOTAL_SUITES);
 
     /* Cross-implementation test vector from scripts/ref_p521_schnorr.py */
     uint8_t sk1[P521_SCALAR_SIZE];
@@ -143,6 +210,28 @@ static void test_schnorr(p521_ctx_t *ctx) {
     CHECK(memcmp(sig1, expected_sig1, P521_SIG_SIZE) == 0);
     CHECK(p521_schnorr_verify(ctx, sig1, msg1, msg1_len, pk1 + 1) == P521_OK);
 
+    /* Keypair fast-path must produce bit-identical signatures for both even-y (sk1) and odd-y (sk2) */
+    p521_keypair_t kp1;
+    uint8_t sig1_kp[P521_SIG_SIZE];
+    CHECK(p521_keypair_create(ctx, &kp1, sk1) == P521_OK);
+    CHECK(p521_schnorr_sign_keypair(ctx, sig1_kp, msg1, msg1_len, &kp1, aux1) == P521_OK);
+    CHECK(memcmp(sig1_kp, expected_sig1, P521_SIG_SIZE) == 0);
+    p521_memzero(&kp1, sizeof(kp1));
+
+    uint8_t sk2_odd[P521_SCALAR_SIZE];
+    hex_to_bytes(sk2_odd, sizeof(sk2_odd),
+        "00000000000000000000000000000000000000000000000000000000000000000000"
+        "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210");
+    p521_keypair_t kp2_odd;
+    uint8_t sig2_a[P521_SIG_SIZE], sig2_b[P521_SIG_SIZE];
+    CHECK(p521_keypair_create(ctx, &kp2_odd, sk2_odd) == P521_OK);
+    CHECK(kp2_odd.pubkey[0] == 0x03);
+    CHECK(p521_schnorr_sign(ctx, sig2_a, msg1, msg1_len, sk2_odd, aux1) == P521_OK);
+    CHECK(p521_schnorr_sign_keypair(ctx, sig2_b, msg1, msg1_len, &kp2_odd, aux1) == P521_OK);
+    CHECK(memcmp(sig2_a, sig2_b, P521_SIG_SIZE) == 0);
+    CHECK(p521_schnorr_verify(ctx, sig2_b, msg1, msg1_len, kp2_odd.pubkey + 1) == P521_OK);
+    p521_memzero(&kp2_odd, sizeof(kp2_odd));
+
     /* Bit flips must fail */
     sig1[0] ^= 0x01;
     CHECK(p521_schnorr_verify(ctx, sig1, msg1, msg1_len, pk1 + 1) == P521_ERR_VERIFY_FAILED);
@@ -157,8 +246,8 @@ static void test_schnorr(p521_ctx_t *ctx) {
     CHECK(p521_schnorr_sign(ctx, empty_sig, (const uint8_t *)"", 0, sk1, NULL) == P521_OK);
     CHECK(p521_schnorr_verify(ctx, empty_sig, (const uint8_t *)"", 0, pk1 + 1) == P521_OK);
 
-    /* Batch verification (8 signatures, random keys) */
-    enum { BATCH_N = 8 };
+    /* Batch verification (0, 1, and 16 signatures -> exercises w=5 signed-digit Pippenger) */
+    enum { BATCH_N = 16 };
     uint8_t sks[BATCH_N][P521_SCALAR_SIZE];
     uint8_t xpks[BATCH_N][P521_XONLY_PUBKEY_SIZE];
     uint8_t sigs[BATCH_N][P521_SIG_SIZE];
@@ -178,6 +267,8 @@ static void test_schnorr(p521_ctx_t *ctx) {
         msg_lens[i] = sizeof(msgs[i]);
         pk_ptrs[i] = xpks[i];
     }
+    CHECK(p521_schnorr_batch_verify(ctx, 0, NULL, NULL, NULL, NULL) == P521_OK);
+    CHECK(p521_schnorr_batch_verify(ctx, 1, sig_ptrs, msg_ptrs, msg_lens, pk_ptrs) == P521_OK);
     CHECK(p521_schnorr_batch_verify(ctx, BATCH_N, sig_ptrs, msg_ptrs, msg_lens, pk_ptrs) == P521_OK);
 
     /* Corrupt one signature in batch -> must fail */
@@ -190,7 +281,53 @@ static void test_schnorr(p521_ctx_t *ctx) {
  * ============================================================================ */
 
 static void test_tweaking(p521_ctx_t *ctx) {
-    printf("[3/6] Testing plain and x-only key tweaking...\n");
+    printf("[3/%d] Testing plain, x-only, and keypair tweaking (with Python KAT)...\n", TOTAL_SUITES);
+
+    /* Python KAT vector: x-only tweak on an ODD-y secret key (sk2 -> 0x03 prefix) */
+    uint8_t sk2[P521_SCALAR_SIZE], tw_scalar[P521_SCALAR_SIZE];
+    uint8_t expected_tw_sk2[P521_SCALAR_SIZE], expected_tw_xpk2[P521_XONLY_PUBKEY_SIZE];
+    hex_to_bytes(sk2, sizeof(sk2),
+        "00000000000000000000000000000000000000000000000000000000000000000000"
+        "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210");
+    hex_to_bytes(tw_scalar, sizeof(tw_scalar),
+        "00000000000000000000000000000000000000000000000000000000000000000000"
+        "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20");
+    hex_to_bytes(expected_tw_sk2, sizeof(expected_tw_sk2),
+        "01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff9"
+        "53abcfef4de16b6289f951bc8dc382cf4deb2234285e2cb5d5ad17a238025119");
+    hex_to_bytes(expected_tw_xpk2, sizeof(expected_tw_xpk2),
+        "00f3545cca37a6adf82867591c804b9ad0a719ae9a1655f24b1da231b47603e00cb4"
+        "70cae87e267f48c3f8e71cb1bf533526d3adeabbfe142d531f215c1fdf3d0e7e");
+
+    uint8_t xpk2_in[P521_XONLY_PUBKEY_SIZE];
+    int in_par = -1;
+    CHECK(p521_xonly_pubkey_create(ctx, xpk2_in, &in_par, sk2) == P521_OK);
+    CHECK(in_par == 1); /* confirms sk2*G has odd y */
+
+    uint8_t kat_sk_out[P521_SCALAR_SIZE], kat_xpk_out[P521_XONLY_PUBKEY_SIZE];
+    int kat_par = -1;
+    CHECK(p521_xonly_seckey_tweak_add(ctx, kat_sk_out, sk2, tw_scalar) == P521_OK);
+    CHECK(p521_xonly_pubkey_tweak_add(ctx, kat_xpk_out, &kat_par, xpk2_in, tw_scalar) == P521_OK);
+    CHECK(memcmp(kat_sk_out, expected_tw_sk2, P521_SCALAR_SIZE) == 0);
+    CHECK(memcmp(kat_xpk_out, expected_tw_xpk2, P521_XONLY_PUBKEY_SIZE) == 0);
+    CHECK(kat_par == 0);
+
+    /* p521_keypair_xonly_tweak_add must produce identical seckey and compressed pubkey */
+    p521_keypair_t kp2;
+    CHECK(p521_keypair_create(ctx, &kp2, sk2) == P521_OK);
+    CHECK(p521_keypair_xonly_tweak_add(ctx, &kp2, tw_scalar) == P521_OK);
+    CHECK(memcmp(kp2.seckey, expected_tw_sk2, P521_SCALAR_SIZE) == 0);
+    CHECK(kp2.pubkey[0] == 0x02);
+    CHECK(memcmp(kp2.pubkey + 1, expected_tw_xpk2, P521_XONLY_PUBKEY_SIZE) == 0);
+
+    /* Tweaking to the point at infinity (d_even + tweak == 0 mod n):
+     * since sk2 has odd y, d_even = n - sk2, so tweak = sk2 cancels d_even to 0! */
+    uint8_t inf_sk[P521_SCALAR_SIZE], inf_xpk[P521_XONLY_PUBKEY_SIZE];
+    CHECK(p521_xonly_seckey_tweak_add(ctx, inf_sk, sk2, sk2) == P521_ERR_INVALID_KEY);
+    CHECK(p521_xonly_pubkey_tweak_add(ctx, inf_xpk, NULL, xpk2_in, sk2) == P521_ERR_INVALID_POINT);
+    CHECK(p521_keypair_create(ctx, &kp2, sk2) == P521_OK);
+    CHECK(p521_keypair_xonly_tweak_add(ctx, &kp2, sk2) == P521_ERR_INVALID_KEY);
+    p521_memzero(&kp2, sizeof(kp2));
 
     for (int trial = 0; trial < 8; ++trial) {
         uint8_t sk[P521_SCALAR_SIZE], tweak[P521_SCALAR_SIZE];
@@ -228,7 +365,7 @@ static void test_tweaking(p521_ctx_t *ctx) {
  * ============================================================================ */
 
 static void test_musig2(p521_ctx_t *ctx) {
-    printf("[4/6] Testing MuSig2 (KeyAgg, tweaking, signing, nonce reuse protection)...\n");
+    printf("[4/%d] Testing MuSig2 (KeyAgg, duplicate-key KAT, tweaking, signing)...\n", TOTAL_SUITES);
 
     /* Cross-verify KeyAgg against Python reference */
     uint8_t sk1[P521_SCALAR_SIZE], sk2[P521_SCALAR_SIZE];
@@ -252,6 +389,116 @@ static void test_musig2(p521_ctx_t *ctx) {
     uint8_t agg_xpk[P521_XONLY_PUBKEY_SIZE];
     CHECK(p521_musig_keyagg(ctx, &keyagg, agg_xpk, pks2, 2) == P521_OK);
     CHECK(memcmp(keyagg.Q, expected_Q, P521_PUBKEY_SIZE) == 0);
+
+    /* Python KAT vector: 3-signer duplicate-key [pk1, pk1, pk2] + plain & x-only tweaks */
+    {
+        const uint8_t *pks_dup[3] = { pk1, pk1, pk2 };
+        p521_musig_keyagg_t ka_dup;
+        uint8_t xpk_dup[P521_XONLY_PUBKEY_SIZE];
+        CHECK(p521_musig_keyagg(ctx, &ka_dup, xpk_dup, pks_dup, 3) == P521_OK);
+        CHECK(ka_dup.has_pk2 == 1);
+        CHECK(memcmp(ka_dup.pk2, pk2, P521_PUBKEY_SIZE) == 0);
+
+        uint8_t tw_plain[P521_SCALAR_SIZE], tw_xonly[P521_SCALAR_SIZE];
+        uint8_t expected_dup_Q[P521_PUBKEY_SIZE], expected_dup_sig[P521_SIG_SIZE];
+        uint8_t expected_dup_psigs[3][P521_MUSIG_PARTIAL_SIZE];
+        hex_to_bytes(tw_plain, sizeof(tw_plain),
+            "00000000000000000000000000000000000000000000000000000000000000000000"
+            "1111111111111111111111111111111111111111111111111111111111111111");
+        hex_to_bytes(tw_xonly, sizeof(tw_xonly),
+            "00000000000000000000000000000000000000000000000000000000000000000000"
+            "2222222222222222222222222222222222222222222222222222222222222222");
+        hex_to_bytes(expected_dup_Q, sizeof(expected_dup_Q),
+            "0301caf0d8dfb3972b027bba7d8d0bad055519b2c66d81fd9e61212164907be4c0de"
+            "169b090f969fbaa172d971d569881de4674d8810e83799c627da0efdf68545b46a");
+        hex_to_bytes(expected_dup_psigs[0], P521_MUSIG_PARTIAL_SIZE,
+            "00393251b35275eff423f5fd4f956d61fb26c5006344da26ca579335431136664abb"
+            "bea948f3ebb176e5252e1734d7842708a8928857528e6c58e5e1354501909c61");
+        hex_to_bytes(expected_dup_psigs[1], P521_MUSIG_PARTIAL_SIZE,
+            "0058d282e156c00c3661df6dbd0c72ab67f4242d5979dbd4115b0406f1d1569aae91"
+            "db5a9768b5f1f7ceb6fbfbdc6b6d1da599df4f77812da7b1a1cc87b5899d1371");
+        hex_to_bytes(expected_dup_psigs[2], P521_MUSIG_PARTIAL_SIZE,
+            "018779352fca5d6d903f2a07e9516ce2171d081f95246a2eb7c113a7f09600c1efd0"
+            "8858f1ffed49a0b83f02058bdc6c6a3153895fa9c55929f64bf5636f989463eb");
+        hex_to_bytes(expected_dup_sig, sizeof(expected_dup_sig),
+            "01ab47a229fee2d6001c62ff6078fca3f3a78c98124c51b963ebaac5a08bedf5c240"
+            "863d3382e40f200ee97f999e951c0605751d27b1846a06d17cf77dfd0bfa633701d5"
+            "63d22978f5473b7cae3fb8edcb74e1602efd5d89ec7792ac2899e67a18f5874d7cd8"
+            "1a70621dfd6d9e6ec6c1312082cb3900a7df5e46c42054143fe1532968fb");
+
+        CHECK(p521_musig_keyagg_tweak(ctx, &ka_dup, xpk_dup, NULL, tw_plain, 0) == P521_OK);
+        CHECK(p521_musig_keyagg_tweak(ctx, &ka_dup, xpk_dup, NULL, tw_xonly, 1) == P521_OK);
+        CHECK(memcmp(ka_dup.Q, expected_dup_Q, P521_PUBKEY_SIZE) == 0);
+
+        const uint8_t dup_msg[] = "MuSig2 duplicate-key tweaked KAT";
+        const size_t dup_msg_len = sizeof(dup_msg) - 1;
+        uint8_t r0[64], r1_seed[64], r2_seed[64];
+        for (size_t i = 0; i < 64; ++i) {
+            r0[i] = (uint8_t)(0x10U + i);
+            r1_seed[i] = (uint8_t)(0x50U + i);
+            r2_seed[i] = (uint8_t)(0x90U + i);
+        }
+        p521_musig_secnonce_t d_sn[3];
+        uint8_t d_pn[3][P521_MUSIG_PUBNONCE_SIZE];
+        CHECK(p521_musig_nonce_gen_internal_det(ctx, &d_sn[0], d_pn[0], r0,
+                                                sk1, pk1, xpk_dup, dup_msg, dup_msg_len, NULL, 0) == P521_OK);
+        CHECK(p521_musig_nonce_gen_internal_det(ctx, &d_sn[1], d_pn[1], r1_seed,
+                                                NULL, pk1, NULL, NULL, 0,
+                                                (const uint8_t *)"ctx", 3) == P521_OK);
+        CHECK(p521_musig_nonce_gen_internal_det(ctx, &d_sn[2], d_pn[2], r2_seed,
+                                                sk2, pk2, xpk_dup, dup_msg, dup_msg_len,
+                                                (const uint8_t *)"ctx2", 4) == P521_OK);
+
+        const uint8_t *d_pn_ptrs[3] = { d_pn[0], d_pn[1], d_pn[2] };
+        uint8_t d_aggnonce[P521_MUSIG_AGGNONCE_SIZE];
+        p521_musig_session_t d_sess;
+        CHECK(p521_musig_nonce_agg(ctx, d_aggnonce, d_pn_ptrs, 3) == P521_OK);
+        CHECK(p521_musig_nonce_process(ctx, &d_sess, d_aggnonce, dup_msg, dup_msg_len, &ka_dup) == P521_OK);
+
+        const uint8_t *d_sks[3] = { sk1, sk1, sk2 };
+        uint8_t d_psigs[3][P521_MUSIG_PARTIAL_SIZE];
+        const uint8_t *d_psig_ptrs[3] = { d_psigs[0], d_psigs[1], d_psigs[2] };
+        for (size_t i = 0; i < 3; ++i) {
+            CHECK(p521_musig_partial_sign(ctx, d_psigs[i], &d_sn[i], d_sks[i], &ka_dup, &d_sess) == P521_OK);
+            CHECK(memcmp(d_psigs[i], expected_dup_psigs[i], P521_MUSIG_PARTIAL_SIZE) == 0);
+            CHECK(p521_musig_partial_sig_verify(ctx, d_psigs[i], d_pn[i], pks_dup[i], &ka_dup, &d_sess) == P521_OK);
+        }
+        uint8_t d_sig[P521_SIG_SIZE];
+        CHECK(p521_musig_partial_sig_agg(ctx, d_sig, &d_sess, d_psig_ptrs, 3) == P521_OK);
+        CHECK(memcmp(d_sig, expected_dup_sig, P521_SIG_SIZE) == 0);
+        CHECK(p521_schnorr_verify(ctx, d_sig, dup_msg, dup_msg_len, xpk_dup) == P521_OK);
+    }
+
+    /* All-identical pubkeys [pk1, pk1] (has_pk2 == 0) end-to-end check */
+    {
+        const uint8_t *pks_same[2] = { pk1, pk1 };
+        p521_musig_keyagg_t ka_same;
+        uint8_t xpk_same[P521_XONLY_PUBKEY_SIZE];
+        CHECK(p521_musig_keyagg(ctx, &ka_same, xpk_same, pks_same, 2) == P521_OK);
+        CHECK(ka_same.has_pk2 == 0);
+
+        p521_musig_secnonce_t s_sn[2];
+        uint8_t s_pn[2][P521_MUSIG_PUBNONCE_SIZE];
+        const uint8_t *s_pn_ptrs[2] = { s_pn[0], s_pn[1] };
+        const uint8_t same_msg[] = "identical-keys";
+        for (size_t i = 0; i < 2; ++i) {
+            CHECK(p521_musig_nonce_gen(ctx, &s_sn[i], s_pn[i], NULL, sk1, pk1,
+                                       xpk_same, same_msg, sizeof(same_msg) - 1, NULL, 0) == P521_OK);
+        }
+        uint8_t s_agg[P521_MUSIG_AGGNONCE_SIZE];
+        p521_musig_session_t s_sess;
+        CHECK(p521_musig_nonce_agg(ctx, s_agg, s_pn_ptrs, 2) == P521_OK);
+        CHECK(p521_musig_nonce_process(ctx, &s_sess, s_agg, same_msg, sizeof(same_msg) - 1, &ka_same) == P521_OK);
+        uint8_t s_ps[2][P521_MUSIG_PARTIAL_SIZE];
+        const uint8_t *s_ps_ptrs[2] = { s_ps[0], s_ps[1] };
+        for (size_t i = 0; i < 2; ++i) {
+            CHECK(p521_musig_partial_sign(ctx, s_ps[i], &s_sn[i], sk1, &ka_same, &s_sess) == P521_OK);
+            CHECK(p521_musig_partial_sig_verify(ctx, s_ps[i], s_pn[i], pk1, &ka_same, &s_sess) == P521_OK);
+        }
+        uint8_t s_sig[P521_SIG_SIZE];
+        CHECK(p521_musig_partial_sig_agg(ctx, s_sig, &s_sess, s_ps_ptrs, 2) == P521_OK);
+        CHECK(p521_schnorr_verify(ctx, s_sig, same_msg, sizeof(same_msg) - 1, xpk_same) == P521_OK);
+    }
 
     /* Full 3-of-3 signing with chained plain + x-only tweaks */
     enum { N_SIGNERS = 3 };
@@ -403,7 +650,139 @@ static void test_frost_sign_subset(p521_ctx_t *ctx,
 }
 
 static void test_frost(p521_ctx_t *ctx) {
-    printf("[5/6] Testing FROST (Trusted Dealer 3-of-5 + Pedersen DKG 2-of-3)...\n");
+    printf("[5/%d] Testing FROST (Python KATs, Dealer 3-of-5, Pedersen DKG 2-of-3)...\n", TOTAL_SUITES);
+
+    /* 5.0 Python KAT vectors covering BOTH (odd Y, even R) and (even Y, odd R) */
+    {
+        uint8_t a0[P521_SCALAR_SIZE];
+        hex_to_bytes(a0, sizeof(a0),
+            "00000000000000000000000000000000000000000000000000000000000000000000"
+            "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210");
+        p521_frost_key_share_t ks[2];
+        p521_frost_pub_share_t ps[2];
+        memset(ks, 0, sizeof(ks));
+        memset(ps, 0, sizeof(ps));
+        CHECK(p521_pubkey_create(ctx, ks[0].group_pubkey, a0) == P521_OK);
+        CHECK(ks[0].group_pubkey[0] == 0x03); /* odd Y */
+        memcpy(ks[1].group_pubkey, ks[0].group_pubkey, P521_PUBKEY_SIZE);
+
+        ks[0].id = 1; ks[0].threshold = 2; ks[0].max_signers = 3;
+        ks[1].id = 3; ks[1].threshold = 2; ks[1].max_signers = 3;
+        hex_to_bytes(ks[0].secret_share, P521_SCALAR_SIZE,
+            "00000000000000000000000000000000000000000000000000000000000000000001"
+            "320fedcba9876544320fedcba9876544320fedcba9876544320fedcba9876543");
+        hex_to_bytes(ks[1].secret_share, P521_SCALAR_SIZE,
+            "00000000000000000000000000000000000000000000000000000000000000000001"
+            "987654320fedcbaa987654320fedcbaa987654320fedcbaa987654320fedcba9");
+        for (size_t i = 0; i < 2; ++i) {
+            CHECK(p521_pubkey_create(ctx, ks[i].public_share, ks[i].secret_share) == P521_OK);
+            ps[i].id = ks[i].id;
+            memcpy(ps[i].public_share, ks[i].public_share, P521_PUBKEY_SIZE);
+        }
+
+        uint8_t fn1_seed[64], fn3_seed[64];
+        for (size_t i = 0; i < 64; ++i) {
+            fn1_seed[i] = (uint8_t)(0xA0U + i);
+            fn3_seed[i] = (uint8_t)(0xC0U + i);
+        }
+        p521_frost_secnonce_t sn[2];
+        p521_frost_commitment_t cm[2];
+        CHECK(p521_frost_nonce_gen_internal_det(ctx, &sn[0], &cm[0], &ks[0], fn1_seed) == P521_OK);
+        CHECK(p521_frost_nonce_gen_internal_det(ctx, &sn[1], &cm[1], &ks[1], fn3_seed) == P521_OK);
+
+        const uint8_t fmsg[] = "FROST 2-of-3 odd-Y KAT vector";
+        const size_t fmsg_len = sizeof(fmsg) - 1;
+        p521_frost_sig_share_t zs[2];
+        CHECK(p521_frost_sign_share(ctx, &zs[0], &sn[0], &ks[0], cm, 2, fmsg, fmsg_len) == P521_OK);
+        CHECK(p521_frost_sign_share(ctx, &zs[1], &sn[1], &ks[1], cm, 2, fmsg, fmsg_len) == P521_OK);
+
+        uint8_t exp_z1[P521_SCALAR_SIZE], exp_z3[P521_SCALAR_SIZE], exp_fsig[P521_SIG_SIZE];
+        hex_to_bytes(exp_z1, sizeof(exp_z1),
+            "00482b829df85bb733490309f8afd0eef07a864c1afc4649c13a82e8101834fedb68"
+            "7e3639167841c7a42bee645b0542a1301a9ee118eff385bdf97fcee496a4b0fc");
+        hex_to_bytes(exp_z3, sizeof(exp_z3),
+            "00015077c4a89a1e3a80e100c88c75ca5cc1934382f64c24ab8e6c8e9280095feecc"
+            "e5279fd3dbc8354a51151d06cd018cae7f6a0f98916e9caacd7d4358bb880b66");
+        hex_to_bytes(exp_fsig, sizeof(exp_fsig),
+            "015e78a02bdccb43f4d84893ee81ef47f0ba0f3bf35c26cc27ee02a95bbf63af1439"
+            "17a5d014c5738003b3df6a4a9c2e001d4c63adff580d80ef38316fb198d3de0c0049"
+            "7bfa62a0f5d56dc9e40ac13c46b94d3c198f9df2926e6cc8ef76a2983e5eca35635d"
+            "d8ea5409fcee7d038161d2442dde9a08f0b181622268c6fd123d522cbc62");
+
+        CHECK(memcmp(zs[0].share, exp_z1, P521_SCALAR_SIZE) == 0);
+        CHECK(memcmp(zs[1].share, exp_z3, P521_SCALAR_SIZE) == 0);
+        CHECK(p521_frost_verify_share(ctx, &zs[0], &ps[0], ks[0].group_pubkey, cm, 2, fmsg, fmsg_len) == P521_OK);
+        CHECK(p521_frost_verify_share(ctx, &zs[1], &ps[1], ks[0].group_pubkey, cm, 2, fmsg, fmsg_len) == P521_OK);
+
+        uint8_t fsig[P521_SIG_SIZE];
+        CHECK(p521_frost_aggregate(ctx, fsig, ks[0].group_pubkey, cm, 2, zs, 2, ps, fmsg, fmsg_len) == P521_OK);
+        CHECK(memcmp(fsig, exp_fsig, P521_SIG_SIZE) == 0);
+        CHECK(p521_schnorr_verify(ctx, fsig, fmsg, fmsg_len, ks[0].group_pubkey + 1) == P521_OK);
+    }
+    {
+        uint8_t b0[P521_SCALAR_SIZE];
+        hex_to_bytes(b0, sizeof(b0),
+            "00000000000000000000000000000000000000000000000000000000000000000000"
+            "123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0");
+        p521_frost_key_share_t ks[2];
+        p521_frost_pub_share_t ps[2];
+        memset(ks, 0, sizeof(ks));
+        memset(ps, 0, sizeof(ps));
+        CHECK(p521_pubkey_create(ctx, ks[0].group_pubkey, b0) == P521_OK);
+        CHECK(ks[0].group_pubkey[0] == 0x02); /* even Y */
+        memcpy(ks[1].group_pubkey, ks[0].group_pubkey, P521_PUBKEY_SIZE);
+
+        ks[0].id = 1; ks[0].threshold = 2; ks[0].max_signers = 3;
+        ks[1].id = 2; ks[1].threshold = 2; ks[1].max_signers = 3;
+        hex_to_bytes(ks[0].secret_share, P521_SCALAR_SIZE,
+            "00000000000000000000000000000000000000000000000000000000000000000000"
+            "456789abcdf01223456789abcdf01223456789abcdf01223456789abcdf01223");
+        hex_to_bytes(ks[1].secret_share, P521_SCALAR_SIZE,
+            "00000000000000000000000000000000000000000000000000000000000000000000"
+            "789abcdf01234556789abcdf01234556789abcdf01234556789abcdf01234556");
+        for (size_t i = 0; i < 2; ++i) {
+            CHECK(p521_pubkey_create(ctx, ks[i].public_share, ks[i].secret_share) == P521_OK);
+            ps[i].id = ks[i].id;
+            memcpy(ps[i].public_share, ks[i].public_share, P521_PUBKEY_SIZE);
+        }
+
+        uint8_t s_three[64], s_four[64];
+        memset(s_three, 3, sizeof(s_three));
+        memset(s_four, 4, sizeof(s_four));
+        p521_frost_secnonce_t sn[2];
+        p521_frost_commitment_t cm[2];
+        CHECK(p521_frost_nonce_gen_internal_det(ctx, &sn[0], &cm[0], &ks[0], s_three) == P521_OK);
+        CHECK(p521_frost_nonce_gen_internal_det(ctx, &sn[1], &cm[1], &ks[1], s_four) == P521_OK);
+
+        const uint8_t fmsg[] = "FROST even-Y odd-R KAT";
+        const size_t fmsg_len = sizeof(fmsg) - 1;
+        p521_frost_sig_share_t zs[2];
+        CHECK(p521_frost_sign_share(ctx, &zs[0], &sn[0], &ks[0], cm, 2, fmsg, fmsg_len) == P521_OK);
+        CHECK(p521_frost_sign_share(ctx, &zs[1], &sn[1], &ks[1], cm, 2, fmsg, fmsg_len) == P521_OK);
+
+        uint8_t exp_z1[P521_SCALAR_SIZE], exp_z2[P521_SCALAR_SIZE], exp_fsig[P521_SIG_SIZE];
+        hex_to_bytes(exp_z1, sizeof(exp_z1),
+            "00284f56c879bebf3d73f3a77621a3ceec034990fb8fbf6b764cb5c867ef3b74d971"
+            "6f7c161372e1e408c3e33748244c08a5aadf5350e22060035dcf0c9c956b903e");
+        hex_to_bytes(exp_z2, sizeof(exp_z2),
+            "019a54af116a52340cd2afd85a31e437f51e40d20a914d7499f3c0f42db386d1fc4e"
+            "5dba0c8e66ea05cb8b33d5b9551320f05e410552a22babae7910641245ecc4f0");
+        hex_to_bytes(exp_fsig, sizeof(exp_fsig),
+            "00c2f197732aac8bb8f31616249c6b6408648b8c0ff4d45f0eae572dc797a9ae3578"
+            "d6f05da44bae5bf2ab3ae07cbab8dca1edbbb68eba1fbaa846c8734433bd8aaa01c2"
+            "a405d9e410f34a46a37fd0538806e1218a6306210ce0104076bc95a2c246d5bfcd36"
+            "22a1d9cbe9d44f170d01795f2996092058a3844c0bb1d6df70aedb58552e");
+
+        CHECK(memcmp(zs[0].share, exp_z1, P521_SCALAR_SIZE) == 0);
+        CHECK(memcmp(zs[1].share, exp_z2, P521_SCALAR_SIZE) == 0);
+        CHECK(p521_frost_verify_share(ctx, &zs[0], &ps[0], ks[0].group_pubkey, cm, 2, fmsg, fmsg_len) == P521_OK);
+        CHECK(p521_frost_verify_share(ctx, &zs[1], &ps[1], ks[0].group_pubkey, cm, 2, fmsg, fmsg_len) == P521_OK);
+
+        uint8_t fsig[P521_SIG_SIZE];
+        CHECK(p521_frost_aggregate(ctx, fsig, ks[0].group_pubkey, cm, 2, zs, 2, ps, fmsg, fmsg_len) == P521_OK);
+        CHECK(memcmp(fsig, exp_fsig, P521_SIG_SIZE) == 0);
+        CHECK(p521_schnorr_verify(ctx, fsig, fmsg, fmsg_len, ks[0].group_pubkey + 1) == P521_OK);
+    }
 
     /* 5a. Trusted dealer 3-of-5 */
     enum { T = 3, N = 5 };
@@ -473,11 +852,24 @@ static void test_frost(p521_ctx_t *ctx) {
     CHECK(p521_frost_dkg_finalize(ctx, &dkg_sec[0], mitm_r1, DKG_N, r2_recv[0], DKG_N,
                                   &tmp_ks, NULL) == P521_ERR_VERIFY_FAILED);
 
-    /* Tampered self R2 share in finalize must fail */
+    /* Tampered self R2 share and tampered peer R2 VSS share in finalize must both fail */
     p521_frost_dkg_r2_pkg_t bad_self_r2[DKG_N];
     memcpy(bad_self_r2, r2_recv[0], sizeof(bad_self_r2));
     bad_self_r2[0].share[P521_SCALAR_SIZE - 1] ^= 0x01;
     CHECK(p521_frost_dkg_finalize(ctx, &dkg_sec[0], r1, DKG_N, bad_self_r2, DKG_N,
+                                  &tmp_ks, NULL) == P521_ERR_VERIFY_FAILED);
+
+    p521_frost_dkg_r2_pkg_t bad_peer_r2[DKG_N];
+    memcpy(bad_peer_r2, r2_recv[0], sizeof(bad_peer_r2));
+    bad_peer_r2[1].share[P521_SCALAR_SIZE - 1] ^= 0x01;
+    CHECK(p521_frost_dkg_finalize(ctx, &dkg_sec[0], r1, DKG_N, bad_peer_r2, DKG_N,
+                                  &tmp_ks, NULL) == P521_ERR_VERIFY_FAILED);
+
+    /* Corrupted peer Schnorr PoK in Round 1 must be rejected in both round2 and finalize */
+    p521_frost_dkg_r1_pkg_t bad_pop_r1[DKG_N] = { r1[0], r1[1], r1[2] };
+    bad_pop_r1[1].pop_z[P521_SCALAR_SIZE - 1] ^= 0x01;
+    CHECK(p521_frost_dkg_round2(ctx, &dkg_sec[0], bad_pop_r1, DKG_N, tmp_r2) == P521_ERR_VERIFY_FAILED);
+    CHECK(p521_frost_dkg_finalize(ctx, &dkg_sec[0], bad_pop_r1, DKG_N, r2_recv[0], DKG_N,
                                   &tmp_ks, NULL) == P521_ERR_VERIFY_FAILED);
 
     /* NULL commitments / duplicate IDs in finalize must fail cleanly (no crash) */
@@ -525,7 +917,7 @@ static void test_frost(p521_ctx_t *ctx) {
  * ============================================================================ */
 
 static void test_bip32(p521_ctx_t *ctx) {
-    printf("[6/6] Testing BIP32 HD key derivation...\n");
+    printf("[6/%d] Testing BIP32 HD key derivation...\n", TOTAL_SUITES);
 
     uint8_t seed[32];
     for (size_t i = 0; i < sizeof(seed); ++i) seed[i] = (uint8_t)i;
@@ -553,10 +945,14 @@ static void test_bip32(p521_ctx_t *ctx) {
     CHECK(memcmp(master.seckey, expected_master_sk, P521_SCALAR_SIZE) == 0);
     CHECK(memcmp(master.chain_code, expected_master_cc, P521_BIP32_CHAINCODE_SIZE) == 0);
 
+    uint8_t expected_child_fp[4];
+    hex_to_bytes(expected_child_fp, sizeof(expected_child_fp), "262b5f59");
+
     CHECK(p521_bip32_derive_path(ctx, &child, &master, "m/44'/0'/0'/0/0") == P521_OK);
     CHECK(child.depth == 5);
     CHECK(memcmp(child.seckey, expected_child_sk, P521_SCALAR_SIZE) == 0);
     CHECK(memcmp(child.chain_code, expected_child_cc, P521_BIP32_CHAINCODE_SIZE) == 0);
+    CHECK(memcmp(child.parent_fingerprint, expected_child_fp, 4) == 0);
 
     /* Non-hardened CKDpriv vs CKDpub commutativity */
     p521_bip32_xprv_t acct, priv_child;
@@ -570,8 +966,14 @@ static void test_bip32(p521_ctx_t *ctx) {
     CHECK(memcmp(pub_child1.chain_code, pub_child2.chain_code, P521_BIP32_CHAINCODE_SIZE) == 0);
     CHECK(memcmp(pub_child1.parent_fingerprint, pub_child2.parent_fingerprint, 4) == 0);
 
-    /* Hardened xpub derivation must fail */
+    /* Hardened xpub derivation and depth==255 overflow must fail */
     CHECK(p521_bip32_derive_xpub(ctx, &pub_child2, &acct_xpub, P521_BIP32_HARDENED_BIT) == P521_ERR_INVALID_ARG);
+    p521_bip32_xprv_t max_depth_xprv = acct;
+    max_depth_xprv.depth = 255;
+    CHECK(p521_bip32_derive_xprv(ctx, &priv_child, &max_depth_xprv, 0) == P521_ERR_INVALID_PATH);
+    p521_bip32_xpub_t max_depth_xpub = acct_xpub;
+    max_depth_xpub.depth = 255;
+    CHECK(p521_bip32_derive_xpub(ctx, &pub_child2, &max_depth_xpub, 0) == P521_ERR_INVALID_PATH);
 
     /* Malformed paths and non-master/invalid keys on "m" must fail */
     CHECK(p521_bip32_derive_path(ctx, &child, &master, "44'/0") == P521_ERR_INVALID_PATH);
@@ -613,7 +1015,7 @@ static void *concurrent_ctx_worker(void *arg) {
 }
 
 static void test_thread_safety(p521_ctx_t *ctx) {
-    printf("[7/7] Testing concurrent multi-threaded sign/verify on shared p521_ctx_t...\n");
+    printf("[7/%d] Testing concurrent multi-threaded sign/verify on shared p521_ctx_t...\n", TOTAL_SUITES);
     enum { N_THREADS = 4 };
     pthread_t tids[N_THREADS];
     thread_test_arg_t args[N_THREADS];
