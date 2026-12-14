@@ -106,14 +106,18 @@ p521_status_t  p521_point_add(p521_ctx_t *ctx, p521_point_t *r,
                               const p521_point_t *a, const p521_point_t *b);
 p521_status_t  p521_point_neg(p521_ctx_t *ctx, p521_point_t *r, const p521_point_t *a);
 
-/** Compute r = k * G. */
+/** Compute r = k * G in constant time (fixed 521-bit blinded scalar). */
 p521_status_t  p521_point_mul_gen(p521_ctx_t *ctx, p521_point_t *r, const p521_scalar_t *k);
 
-/** Compute r = k * P. */
+/** Compute r = k * P (constant-time fixed 521-bit blinded scalar for non-infinity P). */
 p521_status_t  p521_point_mul(p521_ctx_t *ctx, p521_point_t *r,
                               const p521_scalar_t *k, const p521_point_t *p);
 
-/** Compute r = g_scalar * G + p_scalar * P (either scalar may be NULL). */
+/**
+ * Compute r = g_scalar * G + p_scalar * P (either scalar may be NULL).
+ * NOTE: Variable-time when p_scalar != NULL (OpenSSL wNAF); use ONLY on public
+ * verification/aggregation inputs.
+ */
 p521_status_t  p521_point_mul_add(p521_ctx_t *ctx, p521_point_t *r,
                                   const p521_scalar_t *g_scalar,
                                   const p521_scalar_t *p_scalar,

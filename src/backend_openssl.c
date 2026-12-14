@@ -11,9 +11,22 @@
 #include <openssl/obj_mac.h>
 #include <openssl/rand.h>
 
+#define P521_UNCOMP_POINT_SIZE (1 + 2 * P521_XONLY_PUBKEY_SIZE) /* 133 bytes */
+#define P521_GEN_BLIND_M       0x1DULL
+
 /* Immutable once constructed: safe to share concurrently across threads. */
 struct p521_ctx {
     EC_GROUP *group;
+    /*
+     * Precomputed uncompressed generator correction points for constant-time
+     * 521-bit fixed-MSB scalar blinding (m = 0x1D):
+     *   [0]: -((0x100 + m) * 2^512) * G
+     *   [1]: -((0x080 + m) * 2^512) * G
+     *   [2]: -((0x040 + m) * 2^512) * G
+     *   [3]: +((0x020 + m) * 2^512) * G
+     * Every coordinate x and y in all 4 entries has top byte 0x01 (no leading zero).
+     */
+    uint8_t g_corr_oct[4][P521_UNCOMP_POINT_SIZE];
 };
 
 struct p521_point {
@@ -32,14 +45,56 @@ p521_ctx_t *p521_backend_ctx_create(void) {
     p521_ctx_t *ctx = calloc(1, sizeof(*ctx));
     if (!ctx) return NULL;
 
+    BN_CTX *bn_ctx = NULL;
+    EC_POINT *pt = NULL;
+    BIGNUM *c_bn = NULL;
+    int ok = 0;
+
     ERR_set_mark();
     ctx->group = EC_GROUP_new_by_curve_name(NID_secp521r1);
+    bn_ctx = BN_CTX_new();
+    if (!ctx->group || !bn_ctx) goto cleanup;
+
+    pt = EC_POINT_new(ctx->group);
+    c_bn = BN_new();
+    if (!pt || !c_bn) goto cleanup;
+
+    static const uint64_t G_HI_OFFSETS[4] = {
+        0x100ULL + P521_GEN_BLIND_M,
+        0x080ULL + P521_GEN_BLIND_M,
+        0x040ULL + P521_GEN_BLIND_M,
+        0x020ULL + P521_GEN_BLIND_M
+    };
+    static const int G_NEGATE[4] = { 1, 1, 1, 0 };
+
+    for (size_t j = 0; j < 4; ++j) {
+        if (BN_set_word(c_bn, (BN_ULONG)G_HI_OFFSETS[j]) != 1 ||
+            BN_lshift(c_bn, c_bn, 512) != 1 ||
+            EC_POINT_mul(ctx->group, pt, c_bn, NULL, NULL, bn_ctx) != 1) {
+            goto cleanup;
+        }
+        if (G_NEGATE[j] && EC_POINT_invert(ctx->group, pt, bn_ctx) != 1) {
+            goto cleanup;
+        }
+        size_t n = EC_POINT_point2oct(ctx->group, pt, POINT_CONVERSION_UNCOMPRESSED,
+                                      ctx->g_corr_oct[j], P521_UNCOMP_POINT_SIZE, bn_ctx);
+        if (n != P521_UNCOMP_POINT_SIZE ||
+            ctx->g_corr_oct[j][1] == 0U ||
+            ctx->g_corr_oct[j][1 + P521_XONLY_PUBKEY_SIZE] == 0U) {
+            goto cleanup;
+        }
+    }
+    ok = 1;
+
+cleanup:
+    BN_free(c_bn);
+    EC_POINT_free(pt);
+    BN_CTX_free(bn_ctx);
     ERR_pop_to_mark();
-    if (!ctx->group) {
+    if (!ok) {
         p521_backend_ctx_destroy(ctx);
         return NULL;
     }
-
     return ctx;
 }
 
@@ -148,7 +203,71 @@ p521_status_t p521_backend_shake256_final(p521_shake_ctx_t *s, uint8_t *out, siz
  * Point Operations (NIST P-521)
  * ============================================================================ */
 
-static BIGNUM *scalar_to_secure_bn(p521_ctx_t *ctx, const p521_scalar_t *k) {
+static inline uint64_t ct_barrier_u64(uint64_t v) {
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__("" : "+r"(v));
+#endif
+    return v;
+}
+
+static inline uint64_t ct_eq_mask_u64(uint64_t a, uint64_t b) {
+    uint64_t diff = a ^ b;
+    uint64_t nz = (diff | (~diff + 1ULL)) >> 63;
+    return ct_barrier_u64(~(0ULL - nz));
+}
+
+/*
+ * Map any canonical scalar k in [0, n-1] in constant time to an equivalent
+ * blinded scalar s in [2^520, n-1] (exact 521-bit length, big-endian byte 0 == 0x01,
+ * always 9 BIGNUM limbs, zero leading zero bytes in BN_bin2bn, and < n so OpenSSL
+ * never invokes variable-time BN_nnmod).
+ */
+static void blind_scalar_fixed_521(p521_scalar_t *s_out,
+                                   uint64_t masks_out[4],
+                                   const p521_scalar_t *k,
+                                   uint64_t m_hi) {
+    uint64_t top2 = (k->d[8] >> 7) & 3ULL;
+    uint64_t m0 = ct_eq_mask_u64(top2, 0ULL);
+    uint64_t m1 = ct_eq_mask_u64(top2, 1ULL);
+    uint64_t m2 = ct_eq_mask_u64(top2, 2ULL);
+    uint64_t m3 = ct_eq_mask_u64(top2, 3ULL);
+
+    for (size_t i = 0; i < 8; ++i) {
+        s_out->d[i] = k->d[i];
+    }
+    uint64_t hi = k->d[8];
+    s_out->d[8] = (m0 & (hi + (0x100ULL + m_hi))) |
+                  (m1 & (hi + (0x080ULL + m_hi))) |
+                  (m2 & (hi + (0x040ULL + m_hi))) |
+                  (m3 & (hi - (0x020ULL + m_hi)));
+
+    masks_out[0] = m0;
+    masks_out[1] = m1;
+    masks_out[2] = m2;
+    masks_out[3] = m3;
+}
+
+static void select_uncomp_point_ct(uint8_t out[P521_UNCOMP_POINT_SIZE],
+                                   const uint8_t *table_flat,
+                                   const uint64_t masks[4]) {
+    uint8_t bm0 = (uint8_t)(masks[0] & 0xFFULL);
+    uint8_t bm1 = (uint8_t)(masks[1] & 0xFFULL);
+    uint8_t bm2 = (uint8_t)(masks[2] & 0xFFULL);
+    uint8_t bm3 = (uint8_t)(masks[3] & 0xFFULL);
+    const uint8_t *t0 = table_flat;
+    const uint8_t *t1 = table_flat + P521_UNCOMP_POINT_SIZE;
+    const uint8_t *t2 = table_flat + 2U * P521_UNCOMP_POINT_SIZE;
+    const uint8_t *t3 = table_flat + 3U * P521_UNCOMP_POINT_SIZE;
+    for (size_t i = 0; i < P521_UNCOMP_POINT_SIZE; ++i) {
+        out[i] = (uint8_t)((t0[i] & bm0) |
+                           (t1[i] & bm1) |
+                           (t2[i] & bm2) |
+                           (t3[i] & bm3));
+    }
+}
+
+/* Caller must hold ERR_set_mark(). */
+static BIGNUM *scalar_to_secure_bn_marked(p521_ctx_t *ctx, const p521_scalar_t *k) {
     uint8_t buf[P521_SCALAR_SIZE];
     if (p521_scalar_to_bytes(ctx, buf, k) != P521_OK) {
         return NULL;
@@ -173,7 +292,9 @@ p521_point_t *p521_point_new(p521_ctx_t *ctx) {
     if (!ctx) return NULL;
     p521_point_t *p = calloc(1, sizeof(*p));
     if (!p) return NULL;
+    ERR_set_mark();
     p->pt = EC_POINT_new(ctx->group);
+    ERR_pop_to_mark();
     if (!p->pt) {
         free(p);
         return NULL;
@@ -189,34 +310,44 @@ void p521_point_free(p521_point_t *p) {
 
 p521_status_t p521_point_set_infinity(p521_ctx_t *ctx, p521_point_t *p) {
     if (!ctx || !p) return P521_ERR_INVALID_ARG;
-    return EC_POINT_set_to_infinity(ctx->group, p->pt) == 1 ? P521_OK : P521_ERR_BACKEND;
+    ERR_set_mark();
+    int ok = EC_POINT_set_to_infinity(ctx->group, p->pt);
+    ERR_pop_to_mark();
+    return ok == 1 ? P521_OK : P521_ERR_BACKEND;
 }
 
 p521_status_t p521_point_set_generator(p521_ctx_t *ctx, p521_point_t *p) {
     if (!ctx || !p) return P521_ERR_INVALID_ARG;
+    ERR_set_mark();
     const EC_POINT *g = EC_GROUP_get0_generator(ctx->group);
-    if (!g) return P521_ERR_BACKEND;
-    return EC_POINT_copy(p->pt, g) == 1 ? P521_OK : P521_ERR_BACKEND;
+    int ok = g ? EC_POINT_copy(p->pt, g) : 0;
+    ERR_pop_to_mark();
+    return ok == 1 ? P521_OK : P521_ERR_BACKEND;
 }
 
 int p521_point_is_infinity(p521_ctx_t *ctx, const p521_point_t *p) {
     if (!ctx || !p) return 1;
-    return EC_POINT_is_at_infinity(ctx->group, p->pt) == 1;
+    ERR_set_mark();
+    int inf = EC_POINT_is_at_infinity(ctx->group, p->pt);
+    ERR_pop_to_mark();
+    return inf == 1;
 }
 
 p521_status_t p521_point_copy(p521_point_t *dst, const p521_point_t *src) {
     if (!dst || !src) return P521_ERR_INVALID_ARG;
-    return EC_POINT_copy(dst->pt, src->pt) == 1 ? P521_OK : P521_ERR_BACKEND;
+    ERR_set_mark();
+    int ok = EC_POINT_copy(dst->pt, src->pt);
+    ERR_pop_to_mark();
+    return ok == 1 ? P521_OK : P521_ERR_BACKEND;
 }
 
 int p521_point_equal(p521_ctx_t *ctx, const p521_point_t *a, const p521_point_t *b) {
     if (!ctx || !a || !b) return 0;
-    BN_CTX *bn_ctx = BN_CTX_secure_new();
-    if (!bn_ctx) return 0;
     ERR_set_mark();
-    int cmp = EC_POINT_cmp(ctx->group, a->pt, b->pt, bn_ctx);
-    ERR_pop_to_mark();
+    BN_CTX *bn_ctx = BN_CTX_secure_new();
+    int cmp = bn_ctx ? EC_POINT_cmp(ctx->group, a->pt, b->pt, bn_ctx) : -1;
     BN_CTX_free(bn_ctx);
+    ERR_pop_to_mark();
     return cmp == 0;
 }
 
@@ -272,9 +403,9 @@ static inline uint64_t fe_add_carry(uint64_t a, uint64_t b, uint64_t cin, uint64
 #else
 static inline uint64_t fe_add_carry(uint64_t a, uint64_t b, uint64_t cin, uint64_t *out) {
     uint64_t s1 = a + b;
-    uint64_t c1 = (s1 < a) ? 1ULL : 0ULL;
+    uint64_t c1 = ((a & b) | ((a | b) & ~s1)) >> 63;
     uint64_t s2 = s1 + cin;
-    uint64_t c2 = (s2 < s1) ? 1ULL : 0ULL;
+    uint64_t c2 = ((s1 & cin) | ((s1 | cin) & ~s2)) >> 63;
     *out = s2;
     return c1 + c2;
 }
@@ -450,15 +581,19 @@ p521_status_t p521_point_from_compressed(p521_ctx_t *ctx, p521_point_t *out,
     memcpy(uncomp + 1, in + 1, P521_XONLY_PUBKEY_SIZE);
     fe521_to_bytes(uncomp + 1 + P521_XONLY_PUBKEY_SIZE, &y);
 
-    BN_CTX *bn_ctx = BN_CTX_secure_new();
-    if (!bn_ctx) return P521_ERR_ALLOC;
-
     ERR_set_mark();
-    int ok = EC_POINT_oct2point(ctx->group, out->pt, uncomp, sizeof(uncomp), bn_ctx);
-    ERR_pop_to_mark();
-    BN_CTX_free(bn_ctx);
+    BN_CTX *bn_ctx = BN_CTX_secure_new();
+    if (!bn_ctx) {
+        ERR_pop_to_mark();
+        return P521_ERR_ALLOC;
+    }
 
-    if (ok != 1 || EC_POINT_is_at_infinity(ctx->group, out->pt) == 1) {
+    int ok = EC_POINT_oct2point(ctx->group, out->pt, uncomp, sizeof(uncomp), bn_ctx);
+    int inf = (ok == 1) ? EC_POINT_is_at_infinity(ctx->group, out->pt) : 1;
+    BN_CTX_free(bn_ctx);
+    ERR_pop_to_mark();
+
+    if (ok != 1 || inf == 1) {
         return P521_ERR_INVALID_POINT;
     }
     return P521_OK;
@@ -467,15 +602,21 @@ p521_status_t p521_point_from_compressed(p521_ctx_t *ctx, p521_point_t *out,
 p521_status_t p521_point_to_compressed(p521_ctx_t *ctx, uint8_t out[P521_PUBKEY_SIZE],
                                        const p521_point_t *p) {
     if (!ctx || !out || !p) return P521_ERR_INVALID_ARG;
-    if (EC_POINT_is_at_infinity(ctx->group, p->pt) == 1) return P521_ERR_INVALID_POINT;
+    ERR_set_mark();
+    if (EC_POINT_is_at_infinity(ctx->group, p->pt) == 1) {
+        ERR_pop_to_mark();
+        return P521_ERR_INVALID_POINT;
+    }
 
     BN_CTX *bn_ctx = BN_CTX_secure_new();
-    if (!bn_ctx) return P521_ERR_ALLOC;
-    ERR_set_mark();
+    if (!bn_ctx) {
+        ERR_pop_to_mark();
+        return P521_ERR_ALLOC;
+    }
     size_t n = EC_POINT_point2oct(ctx->group, p->pt, POINT_CONVERSION_COMPRESSED,
                                   out, P521_PUBKEY_SIZE, bn_ctx);
-    ERR_pop_to_mark();
     BN_CTX_free(bn_ctx);
+    ERR_pop_to_mark();
     return n == P521_PUBKEY_SIZE ? P521_OK : P521_ERR_BACKEND;
 }
 
@@ -510,60 +651,181 @@ int p521_point_has_odd_y(p521_ctx_t *ctx, const p521_point_t *p) {
 p521_status_t p521_point_add(p521_ctx_t *ctx, p521_point_t *r,
                              const p521_point_t *a, const p521_point_t *b) {
     if (!ctx || !r || !a || !b) return P521_ERR_INVALID_ARG;
-    BN_CTX *bn_ctx = BN_CTX_secure_new();
-    if (!bn_ctx) return P521_ERR_ALLOC;
     ERR_set_mark();
+    BN_CTX *bn_ctx = BN_CTX_secure_new();
+    if (!bn_ctx) {
+        ERR_pop_to_mark();
+        return P521_ERR_ALLOC;
+    }
     int ok = EC_POINT_add(ctx->group, r->pt, a->pt, b->pt, bn_ctx);
-    ERR_pop_to_mark();
     BN_CTX_free(bn_ctx);
+    ERR_pop_to_mark();
     return ok == 1 ? P521_OK : P521_ERR_BACKEND;
 }
 
 p521_status_t p521_point_neg(p521_ctx_t *ctx, p521_point_t *r, const p521_point_t *a) {
     if (!ctx || !r || !a) return P521_ERR_INVALID_ARG;
-    if (r != a && EC_POINT_copy(r->pt, a->pt) != 1) return P521_ERR_BACKEND;
-    BN_CTX *bn_ctx = BN_CTX_secure_new();
-    if (!bn_ctx) return P521_ERR_ALLOC;
     ERR_set_mark();
+    if (r != a && EC_POINT_copy(r->pt, a->pt) != 1) {
+        ERR_pop_to_mark();
+        return P521_ERR_BACKEND;
+    }
+    BN_CTX *bn_ctx = BN_CTX_secure_new();
+    if (!bn_ctx) {
+        ERR_pop_to_mark();
+        return P521_ERR_ALLOC;
+    }
     int ok = EC_POINT_invert(ctx->group, r->pt, bn_ctx);
-    ERR_pop_to_mark();
     BN_CTX_free(bn_ctx);
+    ERR_pop_to_mark();
     return ok == 1 ? P521_OK : P521_ERR_BACKEND;
 }
 
 p521_status_t p521_point_mul_gen(p521_ctx_t *ctx, p521_point_t *r, const p521_scalar_t *k) {
     if (!ctx || !r || !k) return P521_ERR_INVALID_ARG;
-    BIGNUM *k_bn = scalar_to_secure_bn(ctx, k);
-    if (!k_bn) return P521_ERR_ALLOC;
-    BN_CTX *bn_ctx = BN_CTX_secure_new();
-    if (!bn_ctx) {
-        BN_clear_free(k_bn);
-        return P521_ERR_ALLOC;
-    }
+
+    p521_scalar_t s_blind;
+    uint64_t masks[4];
+    uint8_t sel_oct[P521_UNCOMP_POINT_SIZE];
+    blind_scalar_fixed_521(&s_blind, masks, k, P521_GEN_BLIND_M);
+    select_uncomp_point_ct(sel_oct, &ctx->g_corr_oct[0][0], masks);
+
     ERR_set_mark();
-    int ok = EC_POINT_mul(ctx->group, r->pt, k_bn, NULL, NULL, bn_ctx);
-    ERR_pop_to_mark();
+    BIGNUM *s_bn = scalar_to_secure_bn_marked(ctx, &s_blind);
+    BN_CTX *bn_ctx = BN_CTX_secure_new();
+    EC_POINT *tmp = EC_POINT_new(ctx->group);
+    EC_POINT *corr = EC_POINT_new(ctx->group);
+    p521_status_t st = P521_ERR_ALLOC;
+
+    if (!s_bn || !bn_ctx || !tmp || !corr) {
+        goto cleanup;
+    }
+    if (EC_POINT_oct2point(ctx->group, corr, sel_oct, sizeof(sel_oct), bn_ctx) == 1 &&
+        EC_POINT_mul(ctx->group, tmp, s_bn, NULL, NULL, bn_ctx) == 1 &&
+        EC_POINT_add(ctx->group, r->pt, tmp, corr, bn_ctx) == 1) {
+        st = P521_OK;
+    } else {
+        st = P521_ERR_BACKEND;
+    }
+
+cleanup:
+    EC_POINT_clear_free(corr);
+    EC_POINT_clear_free(tmp);
     BN_CTX_free(bn_ctx);
-    BN_clear_free(k_bn);
-    return ok == 1 ? P521_OK : P521_ERR_BACKEND;
+    BN_clear_free(s_bn);
+    ERR_pop_to_mark();
+    p521_scalar_clear(&s_blind);
+    p521_backend_memzero(masks, sizeof(masks));
+    p521_backend_memzero(sel_oct, sizeof(sel_oct));
+    return st;
 }
 
 p521_status_t p521_point_mul(p521_ctx_t *ctx, p521_point_t *r,
                              const p521_scalar_t *k, const p521_point_t *p) {
     if (!ctx || !r || !k || !p) return P521_ERR_INVALID_ARG;
-    BIGNUM *k_bn = scalar_to_secure_bn(ctx, k);
-    if (!k_bn) return P521_ERR_ALLOC;
-    BN_CTX *bn_ctx = BN_CTX_secure_new();
-    if (!bn_ctx) {
-        BN_clear_free(k_bn);
-        return P521_ERR_ALLOC;
-    }
+
     ERR_set_mark();
-    int ok = EC_POINT_mul(ctx->group, r->pt, NULL, p->pt, k_bn, bn_ctx);
-    ERR_pop_to_mark();
+    if (EC_POINT_is_at_infinity(ctx->group, p->pt) == 1) {
+        int ok = EC_POINT_set_to_infinity(ctx->group, r->pt);
+        ERR_pop_to_mark();
+        return ok == 1 ? P521_OK : P521_ERR_BACKEND;
+    }
+
+    BN_CTX *bn_ctx = BN_CTX_secure_new();
+    EC_POINT *p512 = EC_POINT_new(ctx->group);
+    EC_POINT *neg_p512 = EC_POINT_new(ctx->group);
+    EC_POINT *q[4] = { NULL, NULL, NULL, NULL };
+    EC_POINT *tmp = EC_POINT_new(ctx->group);
+    EC_POINT *corr = EC_POINT_new(ctx->group);
+    BIGNUM *s_bn = NULL;
+    p521_scalar_t s_blind;
+    memset(&s_blind, 0, sizeof(s_blind));
+    uint64_t masks[4] = { 0, 0, 0, 0 };
+    uint8_t table_oct[4][P521_UNCOMP_POINT_SIZE];
+    uint8_t sel_oct[P521_UNCOMP_POINT_SIZE];
+    p521_status_t st = P521_ERR_ALLOC;
+
+    if (!bn_ctx || !p512 || !neg_p512 || !tmp || !corr) goto cleanup;
+    for (size_t j = 0; j < 4; ++j) {
+        q[j] = EC_POINT_new(ctx->group);
+        if (!q[j]) goto cleanup;
+    }
+
+    st = P521_ERR_BACKEND;
+    /* Compute P_512 = 2^512 * P and base correction points depending ONLY on public P */
+    if (EC_POINT_copy(p512, p->pt) != 1) goto cleanup;
+    for (int bit = 0; bit < 512; ++bit) {
+        if (EC_POINT_dbl(ctx->group, p512, p512, bn_ctx) != 1) goto cleanup;
+    }
+    if (EC_POINT_copy(neg_p512, p512) != 1 ||
+        EC_POINT_invert(ctx->group, neg_p512, bn_ctx) != 1) {
+        goto cleanup;
+    }
+    /* q[3] = 2^5 * P_512 = (0x020 * 2^512) * P */
+    if (EC_POINT_copy(q[3], p512) != 1) goto cleanup;
+    for (int bit = 0; bit < 5; ++bit) {
+        if (EC_POINT_dbl(ctx->group, q[3], q[3], bn_ctx) != 1) goto cleanup;
+    }
+    /* q[2] = -(0x040 * 2^512)*P, q[1] = -(0x080 * 2^512)*P, q[0] = -(0x100 * 2^512)*P */
+    if (EC_POINT_dbl(ctx->group, q[2], q[3], bn_ctx) != 1 ||
+        EC_POINT_dbl(ctx->group, q[1], q[2], bn_ctx) != 1 ||
+        EC_POINT_dbl(ctx->group, q[0], q[1], bn_ctx) != 1) {
+        goto cleanup;
+    }
+    for (size_t j = 0; j < 3; ++j) {
+        if (EC_POINT_invert(ctx->group, q[j], bn_ctx) != 1) goto cleanup;
+    }
+
+    uint64_t chosen_m = 0ULL;
+    for (uint64_t m = 0ULL; m < 32ULL; ++m) {
+        int all_msb_nonzero = 1;
+        for (size_t j = 0; j < 4; ++j) {
+            size_t n = EC_POINT_point2oct(ctx->group, q[j], POINT_CONVERSION_UNCOMPRESSED,
+                                          table_oct[j], P521_UNCOMP_POINT_SIZE, bn_ctx);
+            if (n != P521_UNCOMP_POINT_SIZE) goto cleanup;
+            if (table_oct[j][1] == 0U || table_oct[j][1 + P521_XONLY_PUBKEY_SIZE] == 0U) {
+                all_msb_nonzero = 0;
+            }
+        }
+        chosen_m = m;
+        if (all_msb_nonzero || m == 31ULL) {
+            break;
+        }
+        for (size_t j = 0; j < 3; ++j) {
+            if (EC_POINT_add(ctx->group, q[j], q[j], neg_p512, bn_ctx) != 1) goto cleanup;
+        }
+        if (EC_POINT_add(ctx->group, q[3], q[3], p512, bn_ctx) != 1) goto cleanup;
+    }
+
+    blind_scalar_fixed_521(&s_blind, masks, k, chosen_m);
+    select_uncomp_point_ct(sel_oct, &table_oct[0][0], masks);
+
+    s_bn = scalar_to_secure_bn_marked(ctx, &s_blind);
+    if (!s_bn) {
+        st = P521_ERR_ALLOC;
+        goto cleanup;
+    }
+    if (EC_POINT_oct2point(ctx->group, corr, sel_oct, sizeof(sel_oct), bn_ctx) == 1 &&
+        EC_POINT_mul(ctx->group, tmp, NULL, p->pt, s_bn, bn_ctx) == 1 &&
+        EC_POINT_add(ctx->group, r->pt, tmp, corr, bn_ctx) == 1) {
+        st = P521_OK;
+    }
+
+cleanup:
+    BN_clear_free(s_bn);
+    EC_POINT_clear_free(corr);
+    EC_POINT_clear_free(tmp);
+    for (size_t j = 0; j < 4; ++j) {
+        EC_POINT_clear_free(q[j]);
+    }
+    EC_POINT_clear_free(neg_p512);
+    EC_POINT_clear_free(p512);
     BN_CTX_free(bn_ctx);
-    BN_clear_free(k_bn);
-    return ok == 1 ? P521_OK : P521_ERR_BACKEND;
+    ERR_pop_to_mark();
+    p521_scalar_clear(&s_blind);
+    p521_backend_memzero(masks, sizeof(masks));
+    p521_backend_memzero(sel_oct, sizeof(sel_oct));
+    return st;
 }
 
 p521_status_t p521_point_mul_add(p521_ctx_t *ctx, p521_point_t *r,
@@ -573,16 +835,21 @@ p521_status_t p521_point_mul_add(p521_ctx_t *ctx, p521_point_t *r,
     if (!ctx || !r) return P521_ERR_INVALID_ARG;
     if (p_scalar && !p) return P521_ERR_INVALID_ARG;
 
+    ERR_set_mark();
     BIGNUM *g_bn = NULL;
     BIGNUM *p_bn = NULL;
     if (g_scalar) {
-        g_bn = scalar_to_secure_bn(ctx, g_scalar);
-        if (!g_bn) return P521_ERR_ALLOC;
+        g_bn = scalar_to_secure_bn_marked(ctx, g_scalar);
+        if (!g_bn) {
+            ERR_pop_to_mark();
+            return P521_ERR_ALLOC;
+        }
     }
     if (p_scalar) {
-        p_bn = scalar_to_secure_bn(ctx, p_scalar);
+        p_bn = scalar_to_secure_bn_marked(ctx, p_scalar);
         if (!p_bn) {
             BN_clear_free(g_bn);
+            ERR_pop_to_mark();
             return P521_ERR_ALLOC;
         }
     }
@@ -591,42 +858,43 @@ p521_status_t p521_point_mul_add(p521_ctx_t *ctx, p521_point_t *r,
     if (!bn_ctx) {
         BN_clear_free(g_bn);
         BN_clear_free(p_bn);
+        ERR_pop_to_mark();
         return P521_ERR_ALLOC;
     }
 
-    ERR_set_mark();
     int ok = EC_POINT_mul(ctx->group, r->pt,
                           g_bn,
                           p ? p->pt : NULL,
                           p_bn,
                           bn_ctx);
-    ERR_pop_to_mark();
     BN_CTX_free(bn_ctx);
     BN_clear_free(g_bn);
     BN_clear_free(p_bn);
+    ERR_pop_to_mark();
     return ok == 1 ? P521_OK : P521_ERR_BACKEND;
 }
 
 p521_status_t p521_point_mul_u32(p521_ctx_t *ctx, p521_point_t *r,
                                  uint32_t scalar_u32, const p521_point_t *p) {
     if (!ctx || !r || !p) return P521_ERR_INVALID_ARG;
-    if (scalar_u32 == 0U || EC_POINT_is_at_infinity(ctx->group, p->pt) == 1) {
+    if (scalar_u32 == 0U || p521_point_is_infinity(ctx, p)) {
         return p521_point_set_infinity(ctx, r);
     }
     if (scalar_u32 == 1U) {
         return (r == p) ? P521_OK : p521_point_copy(r, p);
     }
 
+    ERR_set_mark();
     BN_CTX *bn_ctx = BN_CTX_secure_new();
     EC_POINT *acc = EC_POINT_new(ctx->group);
     if (!bn_ctx || !acc) {
         BN_CTX_free(bn_ctx);
         EC_POINT_free(acc);
+        ERR_pop_to_mark();
         return P521_ERR_ALLOC;
     }
 
     p521_status_t st = P521_OK;
-    ERR_set_mark();
     if (EC_POINT_copy(acc, p->pt) != 1) {
         st = P521_ERR_BACKEND;
         goto cleanup;
@@ -733,7 +1001,11 @@ p521_status_t p521_point_msm(p521_ctx_t *ctx, p521_point_t *r,
     size_t n_buckets = (size_t)half;
     size_t base_windows = (max_bits + w - 1U) / w;
     size_t n_windows = base_windows + 1U;
+    if (n_terms > SIZE_MAX / n_windows) {
+        return P521_ERR_INVALID_ARG;
+    }
 
+    ERR_set_mark();
     BN_CTX *bn_ctx = BN_CTX_secure_new();
     EC_POINT **buckets = calloc(n_buckets, sizeof(*buckets));
     EC_POINT **neg_pts = calloc(n_terms, sizeof(*neg_pts));
@@ -754,12 +1026,11 @@ p521_status_t p521_point_msm(p521_ctx_t *ctx, p521_point_t *r,
     }
     if (g_scalar && !p521_scalar_is_zero(g_scalar)) {
         g_term = EC_POINT_new(ctx->group);
-        g_bn = scalar_to_secure_bn(ctx, g_scalar);
+        g_bn = scalar_to_secure_bn_marked(ctx, g_scalar);
         if (!g_term || !g_bn) goto cleanup;
     }
 
     st = P521_ERR_BACKEND;
-    ERR_set_mark();
 
     size_t top_active_win = 0;
     for (size_t i = 0; i < n_terms; ++i) {
@@ -785,19 +1056,16 @@ p521_status_t p521_point_msm(p521_ctx_t *ctx, p521_point_t *r,
             neg_pts[i] = EC_POINT_new(ctx->group);
             if (!neg_pts[i]) {
                 st = P521_ERR_ALLOC;
-                ERR_pop_to_mark();
                 goto cleanup;
             }
             if (EC_POINT_copy(neg_pts[i], points[i]->pt) != 1 ||
                 EC_POINT_invert(ctx->group, neg_pts[i], bn_ctx) != 1) {
-                ERR_pop_to_mark();
                 goto cleanup;
             }
         }
     }
 
     if (EC_POINT_set_to_infinity(ctx->group, acc) != 1) {
-        ERR_pop_to_mark();
         goto cleanup;
     }
 
@@ -807,7 +1075,6 @@ p521_status_t p521_point_msm(p521_ctx_t *ctx, p521_point_t *r,
         if (win_rev > 0) {
             for (unsigned int d = 0; d < w; ++d) {
                 if (EC_POINT_dbl(ctx->group, acc, acc, bn_ctx) != 1) {
-                    ERR_pop_to_mark();
                     goto cleanup;
                 }
             }
@@ -815,7 +1082,6 @@ p521_status_t p521_point_msm(p521_ctx_t *ctx, p521_point_t *r,
 
         for (size_t b = 0; b < n_buckets; ++b) {
             if (EC_POINT_set_to_infinity(ctx->group, buckets[b]) != 1) {
-                ERR_pop_to_mark();
                 goto cleanup;
             }
         }
@@ -826,14 +1092,12 @@ p521_status_t p521_point_msm(p521_ctx_t *ctx, p521_point_t *r,
                 size_t idx = (size_t)d - 1U;
                 if (EC_POINT_add(ctx->group, buckets[idx],
                                  buckets[idx], points[i]->pt, bn_ctx) != 1) {
-                    ERR_pop_to_mark();
                     goto cleanup;
                 }
             } else if (d < 0) {
                 size_t idx = (size_t)(-d) - 1U;
                 if (EC_POINT_add(ctx->group, buckets[idx],
                                  buckets[idx], neg_pts[i], bn_ctx) != 1) {
-                    ERR_pop_to_mark();
                     goto cleanup;
                 }
             }
@@ -841,7 +1105,6 @@ p521_status_t p521_point_msm(p521_ctx_t *ctx, p521_point_t *r,
 
         if (EC_POINT_set_to_infinity(ctx->group, running) != 1 ||
             EC_POINT_set_to_infinity(ctx->group, win_sum) != 1) {
-            ERR_pop_to_mark();
             goto cleanup;
         }
         int running_inf = 1;
@@ -849,21 +1112,18 @@ p521_status_t p521_point_msm(p521_ctx_t *ctx, p521_point_t *r,
             EC_POINT *bpt = buckets[n_buckets - 1U - b_rev];
             if (EC_POINT_is_at_infinity(ctx->group, bpt) != 1) {
                 if (EC_POINT_add(ctx->group, running, running, bpt, bn_ctx) != 1) {
-                    ERR_pop_to_mark();
                     goto cleanup;
                 }
                 running_inf = 0;
             }
             if (!running_inf) {
                 if (EC_POINT_add(ctx->group, win_sum, win_sum, running, bn_ctx) != 1) {
-                    ERR_pop_to_mark();
                     goto cleanup;
                 }
             }
         }
 
         if (EC_POINT_add(ctx->group, acc, acc, win_sum, bn_ctx) != 1) {
-            ERR_pop_to_mark();
             goto cleanup;
         }
     }
@@ -871,7 +1131,6 @@ p521_status_t p521_point_msm(p521_ctx_t *ctx, p521_point_t *r,
     if (g_bn) {
         if (EC_POINT_mul(ctx->group, g_term, g_bn, NULL, NULL, bn_ctx) != 1 ||
             EC_POINT_add(ctx->group, acc, acc, g_term, bn_ctx) != 1) {
-            ERR_pop_to_mark();
             goto cleanup;
         }
     }
@@ -879,7 +1138,6 @@ p521_status_t p521_point_msm(p521_ctx_t *ctx, p521_point_t *r,
     if (EC_POINT_copy(r->pt, acc) == 1) {
         st = P521_OK;
     }
-    ERR_pop_to_mark();
 
 cleanup:
     free(digits);
@@ -901,5 +1159,6 @@ cleanup:
     EC_POINT_clear_free(g_term);
     BN_clear_free(g_bn);
     BN_CTX_free(bn_ctx);
+    ERR_pop_to_mark();
     return st;
 }

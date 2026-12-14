@@ -70,18 +70,18 @@ static inline uint64_t sub64_borrow(uint64_t a, uint64_t b, uint64_t bin, uint64
 #else
 static inline uint64_t add64_carry(uint64_t a, uint64_t b, uint64_t cin, uint64_t *out) {
     uint64_t s1 = a + b;
-    uint64_t c1 = (s1 < a) ? 1ULL : 0ULL;
+    uint64_t c1 = ((a & b) | ((a | b) & ~s1)) >> 63;
     uint64_t s2 = s1 + cin;
-    uint64_t c2 = (s2 < s1) ? 1ULL : 0ULL;
+    uint64_t c2 = ((s1 & cin) | ((s1 | cin) & ~s2)) >> 63;
     *out = s2;
     return c1 + c2;
 }
 
 static inline uint64_t sub64_borrow(uint64_t a, uint64_t b, uint64_t bin, uint64_t *out) {
     uint64_t d1 = a - b;
-    uint64_t b1 = (a < b) ? 1ULL : 0ULL;
+    uint64_t b1 = ((~a & b) | ((~a | b) & d1)) >> 63;
     uint64_t d2 = d1 - bin;
-    uint64_t b2 = (d1 < bin) ? 1ULL : 0ULL;
+    uint64_t b2 = ((~d1 & bin) | ((~d1 | bin) & d2)) >> 63;
     *out = d2;
     return b1 + b2;
 }
