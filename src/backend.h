@@ -1,0 +1,132 @@
+#ifndef P521_BACKEND_H
+#define P521_BACKEND_H
+
+#include "p521_schnorr.h"
+
+/*
+ * Thin, swappable internal crypto backend interface.
+ *
+ * All protocol modules (schnorr.c, tweak.c, musig2.c, frost.c, bip32.c)
+ * depend ONLY on these primitives and never touch OpenSSL/libcrypto directly.
+ */
+
+#define P521_WIDE_SCALAR_SIZE 98 /* 784 bits -> reduced mod n with bias < 2^-263 */
+
+typedef struct p521_scalar p521_scalar_t;
+typedef struct p521_point  p521_point_t;
+
+/* --- Context --- */
+p521_ctx_t *p521_backend_ctx_create(void);
+void        p521_backend_ctx_destroy(p521_ctx_t *ctx);
+
+/* --- Randomness, Cleansing, Constant-Time Compare --- */
+p521_status_t p521_backend_rand_bytes(uint8_t *out, size_t len);
+void          p521_backend_memzero(void *ptr, size_t len);
+int           p521_backend_ct_memcmp(const void *a, const void *b, size_t len);
+
+/* --- SHAKE256 Streaming XOF --- */
+typedef struct p521_shake_ctx p521_shake_ctx_t;
+
+p521_shake_ctx_t *p521_backend_shake256_new(void);
+void              p521_backend_shake256_free(p521_shake_ctx_t *s);
+p521_status_t     p521_backend_shake256_update(p521_shake_ctx_t *s, const uint8_t *data, size_t len);
+p521_status_t     p521_backend_shake256_final(p521_shake_ctx_t *s, uint8_t *out, size_t out_len);
+
+/* --- Scalar Operations (mod n) --- */
+p521_scalar_t *p521_scalar_new(void);
+void           p521_scalar_free(p521_scalar_t *s);
+
+/** Set scalar from canonical 66-byte big-endian in [0, n-1]. Rejects >= n. */
+p521_status_t  p521_scalar_from_bytes(p521_ctx_t *ctx, p521_scalar_t *out,
+                                      const uint8_t in[P521_SCALAR_SIZE]);
+
+/** Set scalar from arbitrary-length big-endian bytes reduced mod n. */
+p521_status_t  p521_scalar_from_wide_bytes(p521_ctx_t *ctx, p521_scalar_t *out,
+                                           const uint8_t *in, size_t in_len);
+
+/** Set scalar from uint64_t. */
+p521_status_t  p521_scalar_from_u64(p521_scalar_t *out, uint64_t v);
+
+/** Serialize scalar to 66-byte big-endian. */
+p521_status_t  p521_scalar_to_bytes(p521_ctx_t *ctx, uint8_t out[P521_SCALAR_SIZE],
+                                    const p521_scalar_t *s);
+
+/** Sample uniform random scalar in [1, n-1]. */
+p521_status_t  p521_scalar_random(p521_ctx_t *ctx, p521_scalar_t *out);
+
+int            p521_scalar_is_zero(const p521_scalar_t *s);
+int            p521_scalar_is_one(const p521_scalar_t *s);
+p521_status_t  p521_scalar_copy(p521_scalar_t *dst, const p521_scalar_t *src);
+p521_status_t  p521_scalar_add(p521_ctx_t *ctx, p521_scalar_t *r,
+                               const p521_scalar_t *a, const p521_scalar_t *b);
+p521_status_t  p521_scalar_sub(p521_ctx_t *ctx, p521_scalar_t *r,
+                               const p521_scalar_t *a, const p521_scalar_t *b);
+p521_status_t  p521_scalar_mul(p521_ctx_t *ctx, p521_scalar_t *r,
+                               const p521_scalar_t *a, const p521_scalar_t *b);
+p521_status_t  p521_scalar_neg(p521_ctx_t *ctx, p521_scalar_t *r,
+                               const p521_scalar_t *a);
+p521_status_t  p521_scalar_inv(p521_ctx_t *ctx, p521_scalar_t *r,
+                               const p521_scalar_t *a);
+
+/* --- Point Operations (NIST P-521) --- */
+p521_point_t  *p521_point_new(p521_ctx_t *ctx);
+void           p521_point_free(p521_point_t *p);
+
+p521_status_t  p521_point_set_infinity(p521_ctx_t *ctx, p521_point_t *p);
+p521_status_t  p521_point_set_generator(p521_ctx_t *ctx, p521_point_t *p);
+int            p521_point_is_infinity(p521_ctx_t *ctx, const p521_point_t *p);
+p521_status_t  p521_point_copy(p521_point_t *dst, const p521_point_t *src);
+int            p521_point_equal(p521_ctx_t *ctx, const p521_point_t *a, const p521_point_t *b);
+
+/** Parse 67-byte SEC1 compressed point (0x02/0x03 || x). Rejects infinity and invalid x. */
+p521_status_t  p521_point_from_compressed(p521_ctx_t *ctx, p521_point_t *out,
+                                          const uint8_t in[P521_PUBKEY_SIZE]);
+
+/** Serialize non-infinity point to 67-byte SEC1 compressed format. */
+p521_status_t  p521_point_to_compressed(p521_ctx_t *ctx, uint8_t out[P521_PUBKEY_SIZE],
+                                        const p521_point_t *p);
+
+/** Lift 66-byte x-only coordinate (x < p) to the unique curve point with even y. */
+p521_status_t  p521_point_from_xonly(p521_ctx_t *ctx, p521_point_t *out,
+                                     const uint8_t x[P521_XONLY_PUBKEY_SIZE]);
+
+/** Extract 66-byte x coordinate and optional y_parity (0=even, 1=odd) from non-infinity point. */
+p521_status_t  p521_point_to_xonly(p521_ctx_t *ctx, uint8_t x_out[P521_XONLY_PUBKEY_SIZE],
+                                   int *y_parity, const p521_point_t *p);
+
+/** Return 1 if y(p) is odd, 0 if even, -1 on error/infinity. */
+int            p521_point_has_odd_y(p521_ctx_t *ctx, const p521_point_t *p);
+
+/** Verify that a 66-byte big-endian field element is canonical (< p). */
+int            p521_fe_is_canonical(p521_ctx_t *ctx, const uint8_t x[P521_XONLY_PUBKEY_SIZE]);
+
+p521_status_t  p521_point_add(p521_ctx_t *ctx, p521_point_t *r,
+                              const p521_point_t *a, const p521_point_t *b);
+p521_status_t  p521_point_neg(p521_ctx_t *ctx, p521_point_t *r, const p521_point_t *a);
+
+/** Compute r = k * G. */
+p521_status_t  p521_point_mul_gen(p521_ctx_t *ctx, p521_point_t *r, const p521_scalar_t *k);
+
+/** Compute r = k * P. */
+p521_status_t  p521_point_mul(p521_ctx_t *ctx, p521_point_t *r,
+                              const p521_scalar_t *k, const p521_point_t *p);
+
+/** Compute r = g_scalar * G + p_scalar * P (either scalar may be NULL). */
+p521_status_t  p521_point_mul_add(p521_ctx_t *ctx, p521_point_t *r,
+                                  const p521_scalar_t *g_scalar,
+                                  const p521_scalar_t *p_scalar,
+                                  const p521_point_t *p);
+
+/* --- Internal Tagged Hash Helpers (src/hash.c) --- */
+typedef struct p521_tagged_ctx p521_tagged_ctx_t;
+
+p521_tagged_ctx_t *p521_tagged_new(const char *tag);
+void               p521_tagged_free(p521_tagged_ctx_t *t);
+p521_status_t      p521_tagged_update(p521_tagged_ctx_t *t, const uint8_t *data, size_t len);
+p521_status_t      p521_tagged_update_u32_be(p521_tagged_ctx_t *t, uint32_t v);
+p521_status_t      p521_tagged_update_u64_be(p521_tagged_ctx_t *t, uint64_t v);
+p521_status_t      p521_tagged_final(p521_tagged_ctx_t *t, uint8_t *out, size_t out_len);
+p521_status_t      p521_tagged_final_scalar(p521_ctx_t *ctx, p521_tagged_ctx_t *t,
+                                            p521_scalar_t *out);
+
+#endif /* P521_BACKEND_H */
