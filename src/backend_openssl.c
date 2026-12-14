@@ -104,6 +104,22 @@ p521_shake_ctx_t *p521_backend_shake256_new(void) {
     return s;
 }
 
+p521_shake_ctx_t *p521_backend_shake256_clone(const p521_shake_ctx_t *src) {
+    if (!src || !src->md_ctx) return NULL;
+    p521_shake_ctx_t *s = calloc(1, sizeof(*s));
+    if (!s) return NULL;
+    ERR_set_mark();
+    s->md_ctx = EVP_MD_CTX_new();
+    if (!s->md_ctx || EVP_MD_CTX_copy_ex(s->md_ctx, src->md_ctx) != 1) {
+        ERR_pop_to_mark();
+        EVP_MD_CTX_free(s->md_ctx);
+        free(s);
+        return NULL;
+    }
+    ERR_pop_to_mark();
+    return s;
+}
+
 void p521_backend_shake256_free(p521_shake_ctx_t *s) {
     if (!s) return;
     EVP_MD_CTX_free(s->md_ctx);

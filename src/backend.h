@@ -30,6 +30,7 @@ int           p521_backend_ct_memcmp(const void *a, const void *b, size_t len);
 typedef struct p521_shake_ctx p521_shake_ctx_t;
 
 p521_shake_ctx_t *p521_backend_shake256_new(void);
+p521_shake_ctx_t *p521_backend_shake256_clone(const p521_shake_ctx_t *src);
 void              p521_backend_shake256_free(p521_shake_ctx_t *s);
 p521_status_t     p521_backend_shake256_update(p521_shake_ctx_t *s, const uint8_t *data, size_t len);
 p521_status_t     p521_backend_shake256_final(p521_shake_ctx_t *s, uint8_t *out, size_t out_len);
@@ -122,6 +123,7 @@ p521_status_t  p521_point_mul_add(p521_ctx_t *ctx, p521_point_t *r,
 typedef struct p521_tagged_ctx p521_tagged_ctx_t;
 
 p521_tagged_ctx_t *p521_tagged_new(const char *tag);
+p521_tagged_ctx_t *p521_tagged_clone(const p521_tagged_ctx_t *src);
 void               p521_tagged_free(p521_tagged_ctx_t *t);
 p521_status_t      p521_tagged_update(p521_tagged_ctx_t *t, const uint8_t *data, size_t len);
 p521_status_t      p521_tagged_update_u32_be(p521_tagged_ctx_t *t, uint32_t v);
