@@ -205,7 +205,9 @@ p521_status_t p521_keypair_xonly_tweak_add(p521_ctx_t *ctx,
         st = P521_ERR_INVALID_KEY;
         goto cleanup;
     }
-    if (p521_point_from_compressed(ctx, P, keypair->pubkey) != P521_OK) {
+    if (p521_point_from_compressed(ctx, P, keypair->pubkey) != P521_OK ||
+        p521_point_mul_gen(ctx, T, &d) != P521_OK ||
+        !p521_point_equal(ctx, T, P)) {
         st = P521_ERR_INVALID_KEY;
         goto cleanup;
     }

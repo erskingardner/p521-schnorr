@@ -100,6 +100,10 @@ p521_status_t p521_pubkey_verify(p521_ctx_t *ctx, const uint8_t pubkey[P521_PUBK
 p521_status_t p521_xonly_pubkey_verify(p521_ctx_t *ctx,
                                        const uint8_t xonly_pk[P521_XONLY_PUBKEY_SIZE]);
 
+/**
+ * Precomputed keypair (secret key + corresponding compressed pubkey).
+ * Always construct via `p521_keypair_create`; callers must not mutate fields directly.
+ */
 typedef struct {
     uint8_t seckey[P521_SCALAR_SIZE];
     uint8_t pubkey[P521_PUBKEY_SIZE];
@@ -211,7 +215,10 @@ p521_status_t p521_xonly_pubkey_tweak_add(p521_ctx_t *ctx,
                                           const uint8_t xonly_pk[P521_XONLY_PUBKEY_SIZE],
                                           const uint8_t tweak[P521_SCALAR_SIZE]);
 
-/** Apply an x-only (Taproot-style) tweak in-place to a precomputed keypair. */
+/**
+ * Apply an x-only (Taproot-style) tweak in-place to a precomputed keypair.
+ * On failure, `keypair` is zeroized and an error status is returned.
+ */
 p521_status_t p521_keypair_xonly_tweak_add(p521_ctx_t *ctx,
                                            p521_keypair_t *keypair,
                                            const uint8_t tweak[P521_SCALAR_SIZE]);

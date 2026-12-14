@@ -63,24 +63,46 @@ Because $n$ is 521 bits (> 512 bits), SHA-512 alone cannot produce unbiased scal
 
 ## 5. MuSig2 (BIP327-Adapted)
 
-- `KeyAgg`: accepts 67-byte compressed public keys, computes `L = tagged_shake256("P521/KeyAgg list", pk_0 || ... || pk_{u-1}, 64)`, applies the BIP327 second-unique-key optimization ($a_i = 1$ for `pk2`), and aggregates $Q = \sum a_i P_i$.
-- `KeyAggTweak`: supports chained plain and x-only tweaks tracking `(gacc, tacc)`.
+- `KeyAgg`: accepts $u \ge 1$ 67-byte compressed public keys $pk_0, \dots, pk_{u-1}$:
+  1. `L = tagged_shake256("P521/KeyAgg list", pk_0 || ... || pk_{u-1}, 64)`.
+  2. Let `pk2` be the first key in $pk_1, \dots, pk_{u-1}$ with `pk_i != pk_0` (or none if all keys equal `pk_0`).
+  3. `KeyAggCoeff(L, pk2, pk_i)`: `1` if `pk2` exists and `pk_i == pk2`, else `tagged_hash_to_scalar("P521/KeyAgg coefficient", L || pk_i)`.
+  4. $Q = \sum_{i=0}^{u-1} a_i P_i$ (fail if $Q = \mathcal{O}$), `gacc = 1`, `tacc = 0`.
+- `KeyAggTweak(Q, gacc, tacc, t, is_xonly)`:
+  1. If `is_xonly` and $y(Q)$ is odd: $Q \leftarrow -Q$, `gacc <- -gacc mod n`, `tacc <- -tacc mod n`.
+  2. $Q \leftarrow Q + t \cdot G$ (fail if $Q = \mathcal{O}$), `tacc <- (tacc + t) mod n`.
 - `NonceGen`: mixes 64 bytes of fresh CSPRNG entropy with optional `session_rand[64]` (`rand = csprng XOR session_rand`), computes `rand' = seckey XOR tagged_shake256("P521/MuSig/aux", rand, 66)` (if `seckey` provided) or `0x0000 || rand` (if `seckey` omitted), and for `idx` in `{0, 1}` derives:
   `k_{idx+1} = tagged_hash_to_scalar("P521/MuSig/nonce", rand'[66] || uint8(67) || pk[67] || uint8(agg_pk ? 66 : 0) || agg_pk[0 or 66] || uint8(msg ? 1 : 0) || (be64(len(msg)) || msg if msg) || be32(len(extra_in)) || extra_in || uint8(idx))`.
-  Secret nonces are one-shot and zeroized immediately upon `PartialSign`.
-- `NonceProcess` / `PartialSign` / `PartialSigVerify` / `PartialSigAgg`: follows BIP327 parity handling (including `R = G` fallback if `R1 + b*R2 = O`), runs internal self-verification in `PartialSign`, and verifies the final 132-byte signature in `PartialSigAgg`.
+  Public nonce is `compress(k_1 * G) || compress(k_2 * G)` (134 bytes). Secret nonces are one-shot and zeroized immediately upon `PartialSign`.
+- `NonceAgg`: sums $R_{1,\text{agg}} = \sum R_{i,1}$ and $R_{2,\text{agg}} = \sum R_{i,2}$, encoding $\mathcal{O}$ as 67 zero bytes (`0x00 * 67`).
+- `NonceProcess(aggnonce[134], msg, Q)`:
+  1. `b = tagged_hash_to_scalar("P521/MuSig/noncecoef", aggnonce || xbytes(Q) || msg)`.
+  2. $R' = R_{1,\text{agg}} + b \cdot R_{2,\text{agg}}$; $R = R'$ if $R' \ne \mathcal{O}$ else $G$.
+  3. `r_negated = (y(R) & 1)`, `e = tagged_hash_to_scalar("P521/BIP340/challenge", xbytes(R) || xbytes(Q) || msg)`.
+- `PartialSign` / `PartialSigVerify` / `PartialSigAgg`:
+  - Let $g_Q = 1$ if $y(Q)$ is even else $n - 1$, $d = (g_Q \cdot \text{gacc} \cdot d_{\text{raw}}) \bmod n$, and $(k_1', k_2') = (-k_1, -k_2) \bmod n$ if `r_negated` else $(k_1, k_2)$.
+  - Partial signature: $s_i = (k_1' + b \cdot k_2' + e \cdot a_i \cdot d) \bmod n$ (66 bytes; self-verified before return).
+  - Aggregate signature: $s = (\sum s_i + e \cdot g_Q \cdot \text{tacc}) \bmod n$, returning `xbytes(R) || bytes(s)` (verified against `xbytes(Q)` before return).
 
 ## 6. FROST ($t$-of-$n$ Threshold Schnorr)
 
-- Participant IDs: `uint32_t` in $[1, n - 1]$ (encoded as 4-byte big-endian in hashes).
-- Supports both **Trusted Dealer** keygen and 2-round **Pedersen DKG** (with Schnorr PoK `tagged_hash_to_scalar("P521/FROST/dkg_pop", be32(id) || compress(C_0) || compress(R))`, self-package verification, and Feldman VSS verification).
+- Participant IDs: non-zero 32-bit unsigned integers `uint32_t` in $[1, 2^{32} - 1]$ (encoded as 4-byte big-endian `be32(id)` in hashes; group size bounded by `P521_FROST_MAX_PARTICIPANTS = 65535`).
+- **Trusted Dealer**: assigns participant IDs $1, 2, \dots, \text{max\_signers}$ and evaluates $f(x) = \sum_{k=0}^{t-1} a_k x^k \bmod n$.
+- **Pedersen DKG (2-round)**:
+  - Round 1 Schnorr PoK challenge: `c_pop = tagged_hash_to_scalar("P521/FROST/dkg_pop", be32(id) || compress(C_0) || compress(R))`, `z_pop = (k_pop + c_pop * a_{i,0}) mod n`. (Note: applications running concurrent DKG ceremonies should bind Round 1/2 transport messages to a unique ceremony ID at the transport layer.)
+  - Round 2 & Finalize verify all peer PoKs, verify the participant's own Round 1 commitments match its secret polynomial bit-for-bit, and verify every peer's Round 2 share via Feldman VSS ($\sum_{k=0}^{t-1} j^k C_{i,k} = f_i(j) \cdot G$).
 - `NonceGen`: mixes 64 bytes of fresh CSPRNG entropy with optional `aux_rand[64]` (`rand = csprng XOR aux_rand`) and derives `(d_i, e_i)` for `idx` in `{0, 1}` as `tagged_hash_to_scalar("P521/FROST/nonce", rand[64] || secret_share[66] || uint8(idx))`.
-- 2-round signing verifies the signer's own `(D_i, E_i)` appears unmodified in the commitment list (RFC 9591 §5.2) and computes binding factor $\rho_j = \text{tagged\_hash\_to\_scalar}(\text{"P521/FROST/rho"}, \text{compress}(Y) \| \text{be64}(\text{len}(m)) \| m \| B \| \text{be32}(j))$ where $Y$ is the 67-byte compressed group public key and $B$ is the ID-sorted concatenation of `be32(k) || compress(D_k) || compress(E_k)`.
-- BIP340 parity adjustments on $R$ and group pubkey $Y$ yield a standard 132-byte BIP340 Schnorr signature.
+- **2-round Signing & Aggregation**:
+  1. Verify signer's own `(D_i, E_i)` appears unmodified in the commitment list (RFC 9591 §5.2).
+  2. Sort commitments by ascending participant ID into $B = \text{be32}(k_0) \| D_{k_0} \| E_{k_0} \| \dots$.
+  3. Binding factor: $\rho_j = \text{tagged\_hash\_to\_scalar}(\text{"P521/FROST/rho"}, \text{compress}(Y) \| \text{be64}(\text{len}(m)) \| m \| B \| \text{be32}(j))$ where $Y$ is the 67-byte compressed group public key; $R = \sum_j (D_j + \rho_j E_j)$ (fail if $R = \mathcal{O}$).
+  4. Challenge: $c = \text{tagged\_hash\_to\_scalar}(\text{"P521/BIP340/challenge"}, \text{xbytes}(R) \| \text{xbytes}(Y) \| m)$.
+  5. Let $(d_i', e_i') = (-d_i, -e_i) \bmod n$ if $y(R)$ is odd else $(d_i, e_i)$, $s_i' = -s_i \bmod n$ if $y(Y)$ is odd else $s_i$, and $\lambda_i = \prod_{j \ne i} \frac{j}{j - i} \bmod n$.
+  6. Signature share: $z_i = (d_i' + \rho_i e_i' + \lambda_i s_i' c) \bmod n$; aggregate signature: `xbytes(R) || bytes(sum(z_i) mod n)`.
 
 ## 7. BIP32 HD Derivation
 
-- Extended keys carry a 64-byte chain code (`P521_BIP32_CHAINCODE_SIZE`).
-- Master: `I = tagged_shake256("P521/BIP32/master", seed, 162)`; `sk = I[0..97] mod n`, `cc = I[98..161]`.
-- Child: `I = tagged_shake256("P521/BIP32/child", parent_cc || data, 162)` where `data` is `0x00 || sk[66] || be32(idx)` (hardened) or `pk[67] || be32(idx)` (normal); `tweak = I[0..97] mod n`, `child_cc = I[98..161]`.
+- Seed length: at least **16 bytes** (128 bits); extended keys carry a 64-byte chain code (`P521_BIP32_CHAINCODE_SIZE`) and maximum depth `255`.
+- Master: `I = tagged_shake256("P521/BIP32/master", seed, 162)`; `sk = I[0..97] mod n` (fail if `0`), `cc = I[98..161]`.
+- Child: `I = tagged_shake256("P521/BIP32/child", parent_cc || data, 162)` where `data` is `0x00 || sk[66] || be32(idx)` (hardened, `idx >= 2^31`) or `pk[67] || be32(idx)` (normal, `idx < 2^31`); `tweak = I[0..97] mod n`, `child_sk = (parent_sk + tweak) mod n` (fail if `0`), `child_cc = I[98..161]`.
 - Parent fingerprint: `tagged_shake256("P521/BIP32/fingerprint", parent_pk[67], 4)`.

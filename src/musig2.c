@@ -226,7 +226,7 @@ static int musig_keyagg_matches_session(const p521_musig_keyagg_t *keyagg,
     return 1;
 }
 
-p521_status_t p521_musig_nonce_gen_internal_det(
+static p521_status_t musig_nonce_gen_core(
     p521_ctx_t *ctx,
     p521_musig_secnonce_t *secnonce,
     uint8_t pubnonce[P521_MUSIG_PUBNONCE_SIZE],
@@ -343,6 +343,23 @@ cleanup:
     return st;
 }
 
+#if defined(P521_INTERNAL_TESTING)
+p521_status_t p521_musig_nonce_gen_internal_det(
+    p521_ctx_t *ctx,
+    p521_musig_secnonce_t *secnonce,
+    uint8_t pubnonce[P521_MUSIG_PUBNONCE_SIZE],
+    const uint8_t rand64[P521_AUX_RAND_SIZE],
+    const uint8_t seckey[P521_SCALAR_SIZE],
+    const uint8_t pubkey[P521_PUBKEY_SIZE],
+    const uint8_t agg_pk[P521_XONLY_PUBKEY_SIZE],
+    const uint8_t *msg, size_t msg_len,
+    const uint8_t *extra_in, size_t extra_in_len) {
+    return musig_nonce_gen_core(ctx, secnonce, pubnonce, rand64,
+                                seckey, pubkey, agg_pk,
+                                msg, msg_len, extra_in, extra_in_len);
+}
+#endif
+
 p521_status_t p521_musig_nonce_gen(p521_ctx_t *ctx,
                                    p521_musig_secnonce_t *secnonce,
                                    uint8_t pubnonce[P521_MUSIG_PUBNONCE_SIZE],
@@ -358,6 +375,7 @@ p521_status_t p521_musig_nonce_gen(p521_ctx_t *ctx,
     p521_status_t st = p521_backend_rand_bytes(rand_buf, sizeof(rand_buf));
     if (st != P521_OK) {
         p521_backend_memzero(secnonce, sizeof(*secnonce));
+        p521_backend_memzero(pubnonce, P521_MUSIG_PUBNONCE_SIZE);
         return st;
     }
     if (session_rand) {
@@ -366,9 +384,9 @@ p521_status_t p521_musig_nonce_gen(p521_ctx_t *ctx,
         }
     }
 
-    st = p521_musig_nonce_gen_internal_det(ctx, secnonce, pubnonce, rand_buf,
-                                           seckey, pubkey, agg_pk,
-                                           msg, msg_len, extra_in, extra_in_len);
+    st = musig_nonce_gen_core(ctx, secnonce, pubnonce, rand_buf,
+                              seckey, pubkey, agg_pk,
+                              msg, msg_len, extra_in, extra_in_len);
     p521_backend_memzero(rand_buf, sizeof(rand_buf));
     return st;
 }

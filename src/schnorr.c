@@ -126,6 +126,7 @@ p521_status_t p521_keypair_pub(p521_ctx_t *ctx,
                                uint8_t pubkey[P521_PUBKEY_SIZE],
                                const p521_keypair_t *keypair) {
     if (!ctx || !pubkey || !keypair) return P521_ERR_INVALID_ARG;
+    if (p521_seckey_verify(ctx, keypair->seckey) != P521_OK) return P521_ERR_INVALID_KEY;
     p521_status_t st = p521_pubkey_verify(ctx, keypair->pubkey);
     if (st != P521_OK) return st;
     memcpy(pubkey, keypair->pubkey, P521_PUBKEY_SIZE);
@@ -137,6 +138,7 @@ p521_status_t p521_keypair_xonly_pub(p521_ctx_t *ctx,
                                      int *y_parity,
                                      const p521_keypair_t *keypair) {
     if (!ctx || !xonly_pk || !keypair) return P521_ERR_INVALID_ARG;
+    if (p521_seckey_verify(ctx, keypair->seckey) != P521_OK) return P521_ERR_INVALID_KEY;
     return p521_xonly_pubkey_from_pubkey(ctx, xonly_pk, y_parity, keypair->pubkey);
 }
 
@@ -162,8 +164,7 @@ p521_status_t p521_schnorr_sign_keypair(p521_ctx_t *ctx,
     if (!ctx || !sig || (!msg && msg_len > 0) || !keypair) {
         return P521_ERR_INVALID_ARG;
     }
-    if ((keypair->pubkey[0] != 0x02U && keypair->pubkey[0] != 0x03U) ||
-        !p521_fe_is_canonical(ctx, keypair->pubkey + 1)) {
+    if (p521_pubkey_verify(ctx, keypair->pubkey) != P521_OK) {
         return P521_ERR_INVALID_KEY;
     }
 
@@ -258,8 +259,27 @@ p521_status_t p521_schnorr_sign_keypair(p521_ctx_t *ctx,
 
     memcpy(sig, r_x, P521_XONLY_PUBKEY_SIZE);
     st = p521_scalar_to_bytes(ctx, sig + P521_XONLY_PUBKEY_SIZE, &s);
+    if (st != P521_OK) goto cleanup;
+
+    /*
+     * BIP340 fault & keypair-mismatch countermeasure: verify the produced
+     * signature against pk_x before returning. Prevents differential fault
+     * key recovery on deterministic nonces and rejects inconsistent keypairs.
+     */
+    if (p521_schnorr_verify(ctx, sig, msg, msg_len, pk_x) != P521_OK) {
+        uint8_t expected_pk[P521_PUBKEY_SIZE];
+        if (p521_pubkey_create(ctx, expected_pk, keypair->seckey) != P521_OK ||
+            p521_backend_ct_memcmp(expected_pk, keypair->pubkey, P521_PUBKEY_SIZE) != 0) {
+            st = P521_ERR_INVALID_KEY;
+        } else {
+            st = P521_ERR_VERIFY_FAILED;
+        }
+    }
 
 cleanup:
+    if (st != P521_OK) {
+        p521_backend_memzero(sig, P521_SIG_SIZE);
+    }
     p521_tagged_free(h);
     p521_scalar_clear(&d);
     p521_scalar_clear(&k);

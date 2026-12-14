@@ -60,31 +60,64 @@ if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
         target_compile_options(p521_schnorr PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)
         target_link_options(p521_schnorr PUBLIC -fsanitize=address,undefined)
     endif()
-    if(P521_BUILD_FUZZERS)
-        target_compile_options(p521_schnorr PUBLIC -fsanitize=fuzzer-no-link -fno-omit-frame-pointer)
-    endif()
 endif()
 
 if(P521_BUILD_TESTS)
     enable_testing()
     find_package(Threads QUIET)
 
-    add_executable(test_p521_schnorr tests/test_all.c)
-    target_include_directories(test_p521_schnorr PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    target_link_libraries(test_p521_schnorr PRIVATE p521_schnorr p521_crypto_dep)
+    # Compile internal test objects with P521_INTERNAL_TESTING=1 so shipped
+    # libp521_schnorr.a never exports deterministic nonce-gen test hooks.
+    add_library(p521_schnorr_test_objs OBJECT ${P521_SOURCES})
+    target_include_directories(p521_schnorr_test_objs PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_compile_definitions(p521_schnorr_test_objs PRIVATE P521_INTERNAL_TESTING=1)
+    target_link_libraries(p521_schnorr_test_objs PRIVATE p521_crypto_dep)
+
+    add_executable(test_p521_schnorr tests/test_all.c $<TARGET_OBJECTS:p521_schnorr_test_objs>)
+    target_include_directories(test_p521_schnorr PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_compile_definitions(test_p521_schnorr PRIVATE P521_INTERNAL_TESTING=1)
+    target_link_libraries(test_p521_schnorr PRIVATE p521_crypto_dep)
     if(Threads_FOUND)
         target_link_libraries(test_p521_schnorr PRIVATE Threads::Threads)
         target_compile_definitions(test_p521_schnorr PRIVATE P521_HAVE_THREADS=1)
     endif()
     if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+        target_compile_options(p521_schnorr_test_objs PRIVATE
+            ${P521_WARN_AND_HARDEN_FLAGS}
+            -Wno-unused-parameter
+        )
         target_compile_options(test_p521_schnorr PRIVATE ${P521_WARN_AND_HARDEN_FLAGS})
+        if(P521_ENABLE_SANITIZERS)
+            target_compile_options(p521_schnorr_test_objs PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+            target_compile_options(test_p521_schnorr PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+            target_link_options(test_p521_schnorr PRIVATE -fsanitize=address,undefined)
+        endif()
     endif()
     add_test(NAME p521_schnorr_unit COMMAND test_p521_schnorr)
 endif()
 
 if(P521_BUILD_FUZZERS)
-    add_executable(fuzz_p521_verify tests/fuzz_verify.c)
-    target_link_libraries(fuzz_p521_verify PRIVATE p521_schnorr p521_crypto_dep)
-    target_compile_options(fuzz_p521_verify PRIVATE ${P521_WARN_AND_HARDEN_FLAGS} -fsanitize=fuzzer)
+    add_executable(fuzz_p521_verify tests/fuzz_verify.c ${P521_SOURCES})
+    target_include_directories(fuzz_p521_verify PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_link_libraries(fuzz_p521_verify PRIVATE p521_crypto_dep)
+    target_compile_options(fuzz_p521_verify PRIVATE
+        ${P521_WARN_AND_HARDEN_FLAGS}
+        -Wno-unused-parameter
+        -fsanitize=fuzzer
+        -fno-omit-frame-pointer
+    )
     target_link_options(fuzz_p521_verify PRIVATE -fsanitize=fuzzer)
+    if(P521_ENABLE_SANITIZERS)
+        target_compile_options(fuzz_p521_verify PRIVATE -fsanitize=address,undefined)
+        target_link_options(fuzz_p521_verify PRIVATE -fsanitize=address,undefined)
+    endif()
 endif()
