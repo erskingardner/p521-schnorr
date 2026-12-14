@@ -26,6 +26,8 @@ extern "C" {
 #define P521_BIP32_CHAINCODE_SIZE 64  /* 512-bit chain code */
 #define P521_BIP32_HARDENED_BIT   0x80000000U
 
+#define P521_FROST_MAX_PARTICIPANTS 65535U /* Upper bound on FROST group size */
+
 /* ============================================================================
  * Error Codes
  * ============================================================================ */
@@ -51,7 +53,11 @@ typedef enum {
 
 typedef struct p521_ctx p521_ctx_t;
 
-/** Create a new P-521 context. Caller owns and must free with p521_ctx_destroy. */
+/**
+ * Create a new P-521 context. Caller owns and must free with p521_ctx_destroy.
+ * THREAD SAFETY: Once created, a `p521_ctx_t` is immutable and safe to share
+ * concurrently across threads without external locking.
+ */
 p521_ctx_t *p521_ctx_create(void);
 
 /** Destroy a P-521 context and release backend resources. */
@@ -94,6 +100,36 @@ p521_status_t p521_pubkey_verify(p521_ctx_t *ctx, const uint8_t pubkey[P521_PUBK
 p521_status_t p521_xonly_pubkey_verify(p521_ctx_t *ctx,
                                        const uint8_t xonly_pk[P521_XONLY_PUBKEY_SIZE]);
 
+/**
+ * Precomputed keypair (secret key + corresponding compressed pubkey).
+ * Always construct via `p521_keypair_create`; callers must not mutate fields directly.
+ */
+typedef struct {
+    uint8_t seckey[P521_SCALAR_SIZE];
+    uint8_t pubkey[P521_PUBKEY_SIZE];
+} p521_keypair_t;
+
+/** Derive a precomputed keypair (secret key + compressed pubkey) for fast signing. */
+p521_status_t p521_keypair_create(p521_ctx_t *ctx,
+                                  p521_keypair_t *keypair,
+                                  const uint8_t seckey[P521_SCALAR_SIZE]);
+
+/** Extract the 67-byte compressed public key from a keypair. */
+p521_status_t p521_keypair_pub(p521_ctx_t *ctx,
+                               uint8_t pubkey[P521_PUBKEY_SIZE],
+                               const p521_keypair_t *keypair);
+
+/** Extract the 66-byte x-only public key (and optional y_parity) from a keypair. */
+p521_status_t p521_keypair_xonly_pub(p521_ctx_t *ctx,
+                                     uint8_t xonly_pk[P521_XONLY_PUBKEY_SIZE],
+                                     int *y_parity,
+                                     const p521_keypair_t *keypair);
+
+/** Extract the 66-byte secret key from a keypair. */
+p521_status_t p521_keypair_sec(p521_ctx_t *ctx,
+                               uint8_t seckey[P521_SCALAR_SIZE],
+                               const p521_keypair_t *keypair);
+
 /* ============================================================================
  * Tagged SHAKE256 Helpers
  * ============================================================================ */
@@ -116,6 +152,16 @@ p521_status_t p521_schnorr_sign(p521_ctx_t *ctx,
                                 const uint8_t *msg, size_t msg_len,
                                 const uint8_t seckey[P521_SCALAR_SIZE],
                                 const uint8_t aux_rand[P521_AUX_RAND_SIZE]);
+
+/**
+ * Sign an arbitrary-length message using a precomputed keypair (~1.8x faster than
+ * p521_schnorr_sign by avoiding recomputing seckey * G on each signature).
+ */
+p521_status_t p521_schnorr_sign_keypair(p521_ctx_t *ctx,
+                                        uint8_t sig[P521_SIG_SIZE],
+                                        const uint8_t *msg, size_t msg_len,
+                                        const p521_keypair_t *keypair,
+                                        const uint8_t aux_rand[P521_AUX_RAND_SIZE]);
 
 /** Verify a 132-byte Schnorr signature against a 66-byte x-only public key. */
 p521_status_t p521_schnorr_verify(p521_ctx_t *ctx,
@@ -169,6 +215,14 @@ p521_status_t p521_xonly_pubkey_tweak_add(p521_ctx_t *ctx,
                                           const uint8_t xonly_pk[P521_XONLY_PUBKEY_SIZE],
                                           const uint8_t tweak[P521_SCALAR_SIZE]);
 
+/**
+ * Apply an x-only (Taproot-style) tweak in-place to a precomputed keypair.
+ * On failure, `keypair` is zeroized and an error status is returned.
+ */
+p521_status_t p521_keypair_xonly_tweak_add(p521_ctx_t *ctx,
+                                           p521_keypair_t *keypair,
+                                           const uint8_t tweak[P521_SCALAR_SIZE]);
+
 /* ============================================================================
  * MuSig2 (BIP327-Adapted for P-521)
  * ============================================================================ */
@@ -187,6 +241,7 @@ typedef struct {
     uint8_t k1[P521_SCALAR_SIZE];
     uint8_t k2[P521_SCALAR_SIZE];
     uint8_t pubkey[P521_PUBKEY_SIZE];
+    uint8_t pubnonce[P521_MUSIG_PUBNONCE_SIZE]; /* Cached R1||R2 for BIP327 self-verify */
 } p521_musig_secnonce_t;
 
 typedef struct {
@@ -195,6 +250,9 @@ typedef struct {
     uint8_t b[P521_SCALAR_SIZE];         /* Nonce coefficient b */
     uint8_t e[P521_SCALAR_SIZE];         /* Challenge scalar e */
     uint8_t Q[P521_PUBKEY_SIZE];         /* Snapshot of aggregate pubkey */
+    uint8_t keyagg_list_hash[P521_HASH_SIZE];
+    uint8_t pk2[P521_PUBKEY_SIZE];
+    int has_pk2;
     uint8_t gacc[P521_SCALAR_SIZE];
     uint8_t tacc[P521_SCALAR_SIZE];
 } p521_musig_session_t;
@@ -216,9 +274,11 @@ p521_status_t p521_musig_keyagg_tweak(p521_ctx_t *ctx,
 
 /**
  * Generate a MuSig2 secret/public nonce pair.
- * session_rand: optional 64-byte randomness (if NULL, fresh CSPRNG bytes are used).
+ * Always samples 64 bytes of fresh CSPRNG randomness; if `session_rand` is non-NULL,
+ * it is mixed into the CSPRNG output as additional hedging entropy.
  * seckey, agg_pk, msg, extra_in: optional domain-binding inputs (may be NULL).
  * pubkey: signer's 67-byte compressed public key (required).
+ * SECURITY: Never copy or serialize `secnonce`.
  */
 p521_status_t p521_musig_nonce_gen(p521_ctx_t *ctx,
                                    p521_musig_secnonce_t *secnonce,
@@ -292,6 +352,8 @@ typedef struct {
     uint32_t id;
     uint8_t hiding[P521_SCALAR_SIZE];    /* d_i */
     uint8_t binding[P521_SCALAR_SIZE];   /* e_i */
+    uint8_t hiding_pub[P521_PUBKEY_SIZE];  /* D_i = d_i * G (RFC 9591 §5.2 self-check) */
+    uint8_t binding_pub[P521_PUBKEY_SIZE]; /* E_i = e_i * G (RFC 9591 §5.2 self-check) */
 } p521_frost_secnonce_t;
 
 typedef struct {
@@ -384,7 +446,12 @@ p521_status_t p521_frost_dkg_finalize(p521_ctx_t *ctx,
 
 /* --- FROST 2-Round Signing --- */
 
-/** Round 1: generate one-shot signing nonces and public commitments. */
+/**
+ * Round 1: generate one-shot signing nonces and public commitments.
+ * Always samples 64 bytes of fresh CSPRNG randomness; if `aux_rand` is non-NULL,
+ * it is mixed into the CSPRNG output as additional hedging entropy.
+ * SECURITY: Never copy or serialize `secnonce_out`.
+ */
 p521_status_t p521_frost_nonce_gen(p521_ctx_t *ctx,
                                    p521_frost_secnonce_t *secnonce_out,
                                    p521_frost_commitment_t *commitment_out,

@@ -12,7 +12,9 @@
 
 #define P521_WIDE_SCALAR_SIZE 98 /* 784 bits -> reduced mod n with bias < 2^-263 */
 
-typedef struct p521_scalar p521_scalar_t;
+typedef struct p521_scalar {
+    uint64_t d[9];
+} p521_scalar_t;
 typedef struct p521_point  p521_point_t;
 
 /* --- Context --- */
@@ -28,13 +30,13 @@ int           p521_backend_ct_memcmp(const void *a, const void *b, size_t len);
 typedef struct p521_shake_ctx p521_shake_ctx_t;
 
 p521_shake_ctx_t *p521_backend_shake256_new(void);
+p521_shake_ctx_t *p521_backend_shake256_clone(const p521_shake_ctx_t *src);
 void              p521_backend_shake256_free(p521_shake_ctx_t *s);
 p521_status_t     p521_backend_shake256_update(p521_shake_ctx_t *s, const uint8_t *data, size_t len);
 p521_status_t     p521_backend_shake256_final(p521_shake_ctx_t *s, uint8_t *out, size_t out_len);
 
-/* --- Scalar Operations (mod n) --- */
-p521_scalar_t *p521_scalar_new(void);
-void           p521_scalar_free(p521_scalar_t *s);
+/* --- Scalar Operations (mod n, constant-time stack-allocated in src/scalar.c) --- */
+void           p521_scalar_clear(p521_scalar_t *s);
 
 /** Set scalar from canonical 66-byte big-endian in [0, n-1]. Rejects >= n. */
 p521_status_t  p521_scalar_from_bytes(p521_ctx_t *ctx, p521_scalar_t *out,
@@ -104,23 +106,42 @@ p521_status_t  p521_point_add(p521_ctx_t *ctx, p521_point_t *r,
                               const p521_point_t *a, const p521_point_t *b);
 p521_status_t  p521_point_neg(p521_ctx_t *ctx, p521_point_t *r, const p521_point_t *a);
 
-/** Compute r = k * G. */
+/** Compute r = k * G in constant time (complete RCB projective 4-comb). */
 p521_status_t  p521_point_mul_gen(p521_ctx_t *ctx, p521_point_t *r, const p521_scalar_t *k);
 
-/** Compute r = k * P. */
+/** Compute r = k * P in constant time (complete RCB projective 4-bit window). */
 p521_status_t  p521_point_mul(p521_ctx_t *ctx, p521_point_t *r,
                               const p521_scalar_t *k, const p521_point_t *p);
 
-/** Compute r = g_scalar * G + p_scalar * P (either scalar may be NULL). */
+/**
+ * Compute r = g_scalar * G + p_scalar * P (either scalar may be NULL).
+ * NOTE: Variable-time when p_scalar != NULL; use ONLY on public verification/aggregation inputs.
+ */
 p521_status_t  p521_point_mul_add(p521_ctx_t *ctx, p521_point_t *r,
                                   const p521_scalar_t *g_scalar,
                                   const p521_scalar_t *p_scalar,
                                   const p521_point_t *p);
 
+/** Multiply a public point by a public 32-bit unsigned integer (fast variable-time). */
+p521_status_t  p521_point_mul_u32(p521_ctx_t *ctx, p521_point_t *r,
+                                  uint32_t scalar_u32, const p521_point_t *p);
+
+/**
+ * Public-input Multi-Scalar Multiplication (Pippenger bucket method):
+ *   r = (g_scalar ? g_scalar * G : O) + sum_{i=0}^{n_terms-1} scalars[i] * points[i]
+ * NOTE: Variable-time; use ONLY on public verification/aggregation inputs.
+ */
+p521_status_t  p521_point_msm(p521_ctx_t *ctx, p521_point_t *r,
+                              const p521_scalar_t *g_scalar,
+                              size_t n_terms,
+                              const p521_scalar_t *scalars,
+                              p521_point_t *const *points);
+
 /* --- Internal Tagged Hash Helpers (src/hash.c) --- */
 typedef struct p521_tagged_ctx p521_tagged_ctx_t;
 
 p521_tagged_ctx_t *p521_tagged_new(const char *tag);
+p521_tagged_ctx_t *p521_tagged_clone(const p521_tagged_ctx_t *src);
 void               p521_tagged_free(p521_tagged_ctx_t *t);
 p521_status_t      p521_tagged_update(p521_tagged_ctx_t *t, const uint8_t *data, size_t len);
 p521_status_t      p521_tagged_update_u32_be(p521_tagged_ctx_t *t, uint32_t v);
@@ -128,5 +149,26 @@ p521_status_t      p521_tagged_update_u64_be(p521_tagged_ctx_t *t, uint64_t v);
 p521_status_t      p521_tagged_final(p521_tagged_ctx_t *t, uint8_t *out, size_t out_len);
 p521_status_t      p521_tagged_final_scalar(p521_ctx_t *ctx, p521_tagged_ctx_t *t,
                                             p521_scalar_t *out);
+
+#if defined(P521_INTERNAL_TESTING)
+/* --- Internal Deterministic Helpers for KAT Vector Verification (Test Builds Only) --- */
+p521_status_t      p521_musig_nonce_gen_internal_det(
+                       p521_ctx_t *ctx,
+                       p521_musig_secnonce_t *secnonce,
+                       uint8_t pubnonce[P521_MUSIG_PUBNONCE_SIZE],
+                       const uint8_t rand64[P521_AUX_RAND_SIZE],
+                       const uint8_t seckey[P521_SCALAR_SIZE],
+                       const uint8_t pubkey[P521_PUBKEY_SIZE],
+                       const uint8_t agg_pk[P521_XONLY_PUBKEY_SIZE],
+                       const uint8_t *msg, size_t msg_len,
+                       const uint8_t *extra_in, size_t extra_in_len);
+
+p521_status_t      p521_frost_nonce_gen_internal_det(
+                       p521_ctx_t *ctx,
+                       p521_frost_secnonce_t *secnonce_out,
+                       p521_frost_commitment_t *commitment_out,
+                       const p521_frost_key_share_t *key_share,
+                       const uint8_t rand64[P521_AUX_RAND_SIZE]);
+#endif
 
 #endif /* P521_BACKEND_H */

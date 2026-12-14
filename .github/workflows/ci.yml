@@ -1,0 +1,113 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  python-reference:
+    name: Pure-Python Reference & KAT Sync
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run pure-Python reference self-check & verify C test vectors match
+        run: python3 scripts/ref_p521_schnorr.py --verify-c-tests
+
+  linux:
+    name: Linux (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: gcc-release
+            cc: gcc
+            cflags: -Werror
+            ldflags: ""
+            cmake_args: -DCMAKE_BUILD_TYPE=Release
+          - name: clang-release
+            cc: clang
+            cflags: -Werror
+            ldflags: ""
+            cmake_args: -DCMAKE_BUILD_TYPE=Release
+          - name: gcc-asan-ubsan
+            cc: gcc
+            cflags: -Werror
+            ldflags: ""
+            cmake_args: -DCMAKE_BUILD_TYPE=RelWithDebInfo -DP521_ENABLE_SANITIZERS=ON
+          - name: gcc-portable-32bit-scalar-asan
+            cc: gcc
+            cflags: -Werror -DP521_FORCE_PORTABLE_SCALAR
+            ldflags: ""
+            cmake_args: -DCMAKE_BUILD_TYPE=RelWithDebInfo -DP521_ENABLE_SANITIZERS=ON
+          - name: gcc-tsan
+            cc: gcc
+            cflags: -fsanitize=thread -Werror
+            ldflags: -fsanitize=thread
+            cmake_args: -DCMAKE_BUILD_TYPE=RelWithDebInfo
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake pkg-config libssl-dev clang
+      - name: Configure
+        env:
+          CC: ${{ matrix.cc }}
+          CFLAGS: ${{ matrix.cflags }}
+          LDFLAGS: ${{ matrix.ldflags }}
+        run: cmake -S . -B build ${{ matrix.cmake_args }}
+      - name: Build
+        run: cmake --build build -j
+      - name: Test
+        env:
+          ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+          TSAN_OPTIONS: halt_on_error=1
+        run: ctest --test-dir build --output-on-failure
+
+  fuzz-smoke:
+    name: Clang libFuzzer + ASan/UBSan Smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Clang sanitizer & fuzzer runtimes
+        run: |
+          sudo apt-get update
+          CLANG_MAJOR="$(clang -dumpversion | cut -d. -f1)"
+          sudo apt-get install -y --no-install-recommends \
+            cmake pkg-config libssl-dev clang "libclang-rt-${CLANG_MAJOR}-dev"
+      - name: Configure & build fuzzer
+        env:
+          CC: clang
+          CFLAGS: -Werror
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DP521_BUILD_FUZZERS=ON -DP521_ENABLE_SANITIZERS=ON
+          cmake --build build -j
+      - name: Run unit tests & fuzzer smoke run with seed corpus
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          ctest --test-dir build --output-on-failure
+          ./build/fuzz_p521_verify tests/fuzz_corpus -runs=2500 -max_len=256
+
+  macos:
+    name: macOS (AppleClang Release)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure & build
+        env:
+          CFLAGS: -Werror
+        run: |
+          OPENSSL_PREFIX="$(brew --prefix openssl@3)"
+          PKG_CONFIG_PATH="${OPENSSL_PREFIX}/lib/pkgconfig" \
+            cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOPENSSL_ROOT_DIR="${OPENSSL_PREFIX}"
+          cmake --build build -j
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
