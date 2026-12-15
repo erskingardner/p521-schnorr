@@ -43,32 +43,43 @@ jobs:
 
   linux:
     name: Linux (${{ matrix.name }})
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - name: gcc-release
+            os: ubuntu-latest
+            cc: gcc
+            cflags: -Werror
+            ldflags: ""
+            cmake_args: -DCMAKE_BUILD_TYPE=Release
+          - name: gcc-arm64-release
+            os: ubuntu-24.04-arm
             cc: gcc
             cflags: -Werror
             ldflags: ""
             cmake_args: -DCMAKE_BUILD_TYPE=Release
           - name: clang-release
+            os: ubuntu-latest
             cc: clang
             cflags: -Werror
             ldflags: ""
             cmake_args: -DCMAKE_BUILD_TYPE=Release
           - name: gcc-asan-ubsan
+            os: ubuntu-latest
             cc: gcc
             cflags: -Werror
             ldflags: ""
             cmake_args: -DCMAKE_BUILD_TYPE=RelWithDebInfo -DP521_ENABLE_SANITIZERS=ON
           - name: gcc-portable-32bit-scalar-asan
+            os: ubuntu-latest
             cc: gcc
             cflags: -Werror -DP521_FORCE_PORTABLE_SCALAR
             ldflags: ""
             cmake_args: -DCMAKE_BUILD_TYPE=RelWithDebInfo -DP521_ENABLE_SANITIZERS=ON
           - name: gcc-tsan
+            os: ubuntu-latest
             cc: gcc
             cflags: -fsanitize=thread -Werror
             ldflags: -fsanitize=thread
@@ -136,7 +147,9 @@ jobs:
 
   macos:
     name: macOS (AppleClang Release)
-    runs-on: macos-latest
+    # Use Intel macOS runner to avoid GitHub's macOS arm64 capacity queue timeouts;
+    # arm64 coverage is provided by Linux (gcc-arm64-release).
+    runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v4
       - name: Configure & build
