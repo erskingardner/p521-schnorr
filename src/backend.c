@@ -1722,7 +1722,9 @@ int p521_point_equal(p521_ctx_t *ctx, const p521_point_t *a, const p521_point_t 
     p521_backend_memzero(&x2z1, sizeof(x2z1));
     p521_backend_memzero(&y1z2, sizeof(y1z2));
     p521_backend_memzero(&y2z1, sizeof(y2z1));
-    return (int)(eq & 1ULL);
+    int res = (int)(eq & 1ULL);
+    P521_DECLASSIFY(&res, sizeof(res));
+    return res;
 }
 
 int p521_fe_is_canonical(p521_ctx_t *ctx, const uint8_t x[P521_XONLY_PUBKEY_SIZE]) {

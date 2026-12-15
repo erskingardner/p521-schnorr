@@ -284,21 +284,21 @@ p521_status_t p521_bip32_derive_path(p521_ctx_t *ctx,
     return P521_OK;
 }
 
-static void write_be32(uint8_t out[4], uint32_t v) {
+static void write_be32(uint8_t *out, uint32_t v) {
     out[0] = (uint8_t)((v >> 24) & 0xFFU);
     out[1] = (uint8_t)((v >> 16) & 0xFFU);
     out[2] = (uint8_t)((v >> 8) & 0xFFU);
     out[3] = (uint8_t)(v & 0xFFU);
 }
 
-static uint32_t read_be32(const uint8_t in[4]) {
+static uint32_t read_be32(const uint8_t *in) {
     return ((uint32_t)in[0] << 24) |
            ((uint32_t)in[1] << 16) |
            ((uint32_t)in[2] << 8) |
            (uint32_t)in[3];
 }
 
-static int bip32_depth0_valid(uint8_t depth, const uint8_t fp[4], uint32_t child_index) {
+static int bip32_depth0_valid(uint8_t depth, const uint8_t *fp, uint32_t child_index) {
     if (depth != 0U) return 1;
     return child_index == 0U && fp[0] == 0U && fp[1] == 0U && fp[2] == 0U && fp[3] == 0U;
 }
