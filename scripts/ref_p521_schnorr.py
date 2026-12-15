@@ -477,15 +477,32 @@ if __name__ == "__main__":
     assert frost2_rodd
     assert schnorr_verify(frost2_sig, frost2_msg, frost2_group_pk[1:])
 
+    # Vector 7: BIP32 canonical 140-byte xpub serialization for m/44'/0'/0'/0/0
+    c_pk_comp = point_compress(point_mul(c_sk, G))
+    bip32_child_xpub_ser = bytes([5]) + c_fp + struct.pack(">I", 0) + c_cc + c_pk_comp
+    assert len(bip32_child_xpub_ser) == 140
+
+    # Vector 8: FROST x-only tweak on odd-y group key (Vector 5) by tw_scalar
+    assert frost_group_pk[0] == 0x03
+    frost_tw_group_pt = point_add(point_neg(point_decompress(frost_group_pk)), point_mul(tw_scalar, G))
+    frost_tw_group_pk = point_compress(frost_tw_group_pt)
+    frost_tw_share1 = (-frost_shares[1] + tw_scalar) % N
+
+    # Vector 9: Schnorr boundary KAT (empty message, all-zero aux_rand)
+    sig_zero_aux = schnorr_sign(sk1, b"", bytes(32))
+    assert schnorr_verify(sig_zero_aux, b"", pk1_comp[1:])
+
     vectors = {
         "SCHNORR_SK1": int_to_bytes66(sk1).hex(),
         "SCHNORR_PK1_COMP": pk1_comp.hex(),
         "SCHNORR_SIG1": sig1.hex(),
+        "SCHNORR_ZERO_AUX_SIG": sig_zero_aux.hex(),
         "BIP32_MASTER_SK": int_to_bytes66(m_sk).hex(),
         "BIP32_MASTER_CC": m_cc.hex(),
         "BIP32_CHILD_SK": int_to_bytes66(c_sk).hex(),
         "BIP32_CHILD_CC": c_cc.hex(),
         "BIP32_CHILD_FP": c_fp.hex(),
+        "BIP32_CHILD_XPUB_SER": bip32_child_xpub_ser.hex(),
         "TWEAK_SK2_OUT": int_to_bytes66(tw_sk2).hex(),
         "TWEAK_XPK2_OUT": tw_xpk2.hex(),
         "MUSIG_AGG_Q_COMP": point_compress(Q_2).hex(),
@@ -500,6 +517,8 @@ if __name__ == "__main__":
         "FROST_Z1": frost_zshares[1].hex(),
         "FROST_Z3": frost_zshares[3].hex(),
         "FROST_SIG": frost_sig.hex(),
+        "FROST_TW_GROUP_PK": frost_tw_group_pk.hex(),
+        "FROST_TW_SHARE1": int_to_bytes66(frost_tw_share1).hex(),
         "FROST2_SHARE1": int_to_bytes66(frost2_shares[1]).hex(),
         "FROST2_SHARE2": int_to_bytes66(frost2_shares[2]).hex(),
         "FROST2_Z1": frost2_zshares[1].hex(),

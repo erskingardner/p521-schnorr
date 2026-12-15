@@ -1042,6 +1042,19 @@ static void test_schnorr(p521_ctx_t *ctx) {
     CHECK(memcmp(sig1, expected_sig1, P521_SIG_SIZE) == 0);
     CHECK(p521_schnorr_verify(ctx, sig1, msg1, msg1_len, pk1 + 1) == P521_OK);
 
+    /* Boundary KAT: empty message with all-zero aux_rand */
+    uint8_t expected_zero_aux_sig[P521_SIG_SIZE];
+    hex_to_bytes(expected_zero_aux_sig, sizeof(expected_zero_aux_sig),
+        "0003121a1ced22012df80bd30acb4de995707c55a7e18b93d7fa3b808c0ccd83a104"
+        "e5ac63436eb56f787c45d54f5cb4a575e12816bd9f0730c5bc223fd3cca8e150017e"
+        "8c7211d87739bb544168aedc7f0097ee3a08287cba69fe58db7ba6840f17c97941b9"
+        "ca955773deb8df0d041b6ef0f81f750b5acfe244a33a9cd9f3038a698173");
+    uint8_t kat_zero_aux[P521_AUX_RAND_SIZE] = {0};
+    uint8_t sig_zero[P521_SIG_SIZE];
+    CHECK(p521_schnorr_sign(ctx, sig_zero, (const uint8_t *)"", 0, sk1, kat_zero_aux) == P521_OK);
+    CHECK(memcmp(sig_zero, expected_zero_aux_sig, P521_SIG_SIZE) == 0);
+    CHECK(p521_schnorr_verify(ctx, sig_zero, (const uint8_t *)"", 0, pk1 + 1) == P521_OK);
+
     /* Keypair fast-path must produce bit-identical signatures for both even-y (sk1) and odd-y (sk2) */
     p521_keypair_t kp1;
     uint8_t sig1_kp[P521_SIG_SIZE];
@@ -1953,6 +1966,32 @@ static void test_frost(p521_ctx_t *ctx) {
         CHECK(p521_frost_aggregate(ctx, fsig_un, ks[0].group_pubkey, cm, 2, zs, 2, NULL, fmsg, fmsg_len) == P521_OK);
         CHECK(memcmp(fsig_un, exp_fsig, P521_SIG_SIZE) == 0);
 
+        /* Python KAT: FROST x-only tweak on odd-y group key (Vector 5) by tw_scalar */
+        {
+            uint8_t tw_kat[P521_SCALAR_SIZE];
+            uint8_t exp_ftw_group[P521_PUBKEY_SIZE];
+            uint8_t exp_ftw_share1[P521_SCALAR_SIZE];
+            hex_to_bytes(tw_kat, sizeof(tw_kat),
+                "00000000000000000000000000000000000000000000000000000000000000000000"
+                "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20");
+            hex_to_bytes(exp_ftw_group, sizeof(exp_ftw_group),
+                "0200f3545cca37a6adf82867591c804b9ad0a719ae9a1655f24b1da231b47603e00c"
+                "b470cae87e267f48c3f8e71cb1bf533526d3adeabbfe142d531f215c1fdf3d0e7e");
+            hex_to_bytes(exp_ftw_share1, sizeof(exp_ftw_share1),
+                "01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff9"
+                "20789cbc1aae382f56c61e895a904f9c1ab7ef00f52af982a279e46f04cf1de6");
+            p521_frost_key_share_t ks_tw_kat;
+            p521_frost_pub_share_t ps_tw_kat;
+            uint8_t grp_tw_kat[P521_PUBKEY_SIZE];
+            CHECK(p521_frost_key_share_tweak_add(ctx, &ks_tw_kat, &ks[0], tw_kat, 1) == P521_OK);
+            CHECK(p521_frost_pub_share_tweak_add(ctx, &ps_tw_kat, grp_tw_kat, &ps[0], ks[0].group_pubkey, tw_kat, 1) == P521_OK);
+            CHECK(memcmp(ks_tw_kat.group_pubkey, exp_ftw_group, P521_PUBKEY_SIZE) == 0);
+            CHECK(memcmp(grp_tw_kat, exp_ftw_group, P521_PUBKEY_SIZE) == 0);
+            CHECK(memcmp(ks_tw_kat.secret_share, exp_ftw_share1, P521_SCALAR_SIZE) == 0);
+            CHECK(memcmp(ks_tw_kat.public_share, ps_tw_kat.public_share, P521_PUBKEY_SIZE) == 0);
+            p521_memzero(&ks_tw_kat, sizeof(ks_tw_kat));
+        }
+
         /* Folded aggregate-equation check must reject valid shares paired with inconsistent pub_shares */
         p521_frost_pub_share_t fake_ps[2] = { ps[0], ps[1] };
         uint8_t fake_sk[P521_SCALAR_SIZE];
@@ -2481,6 +2520,14 @@ static void test_bip32(p521_ctx_t *ctx) {
 
         CHECK(p521_bip32_xpub_serialize(ctx, xpub_bytes, &expected_child_xpub) == P521_OK);
         CHECK(xpub_bytes[0] == 5);
+        uint8_t expected_xpub_ser[P521_BIP32_EXTKEY_SIZE];
+        hex_to_bytes(expected_xpub_ser, sizeof(expected_xpub_ser),
+            "051ca042340000000021461257d73792e99960439945e9f186244ee67aea235d0119"
+            "64fa9e0406a4fecd3016e6f054646c41fc51f0551c16dab94246882bef551c19374d"
+            "4a830950ef03014cc78a410fc9700b5b21efcde02b724890d7ee09202561c3ccde71"
+            "03cd475864b572e782b55c67a1a5759ef6eca99270d63ce96aac1ed9b500d5b73d5d"
+            "b70ab755");
+        CHECK(memcmp(xpub_bytes, expected_xpub_ser, P521_BIP32_EXTKEY_SIZE) == 0);
         CHECK(p521_bip32_xpub_deserialize(ctx, &xpub_rt, xpub_bytes) == P521_OK);
         CHECK(xpub_rt.depth == expected_child_xpub.depth && xpub_rt.child_index == expected_child_xpub.child_index);
         CHECK(memcmp(xpub_rt.pubkey, expected_child_xpub.pubkey, P521_PUBKEY_SIZE) == 0);

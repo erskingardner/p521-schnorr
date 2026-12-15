@@ -165,3 +165,49 @@ jobs:
         run: |
           cmake -S . -B build-custom-rng -DCMAKE_BUILD_TYPE=Release -DP521_BUILD_TESTS=OFF -DCMAKE_C_FLAGS="/DP521_CUSTOM_RNG"
           cmake --build build-custom-rng --config Release --parallel
+
+  valgrind-ctime:
+    name: Valgrind Constant-Time (${{ matrix.cc }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Valgrind and compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake valgrind ${{ matrix.cc }}
+      - name: Build constant-time test (Release)
+        env:
+          CC: ${{ matrix.cc }}
+          CFLAGS: -Werror
+        run: |
+          cmake -S . -B build-ct -DCMAKE_BUILD_TYPE=Release -DP521_BUILD_TESTS=OFF -DP521_BUILD_CTIME_TEST=ON
+          cmake --build build-ct -j
+      - name: Run Valgrind Memcheck constant-time test
+        run: valgrind --error-exitcode=42 --track-origins=yes ./build-ct/valgrind_ctime_p521
+
+  big-endian-s390x:
+    name: Big-Endian s390x (GCC + QEMU)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install s390x cross-compiler and QEMU user emulator
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake gcc-s390x-linux-gnu qemu-user
+      - name: Cross-compile for s390x (Release)
+        env:
+          CFLAGS: -Werror
+        run: |
+          cmake -S . -B build-s390x \
+            -DCMAKE_SYSTEM_NAME=Linux \
+            -DCMAKE_SYSTEM_PROCESSOR=s390x \
+            -DCMAKE_C_COMPILER=s390x-linux-gnu-gcc \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-s390x -j
+      - name: Run full unit/KAT suite under qemu-s390x
+        run: |
+          qemu-s390x -L /usr/s390x-linux-gnu ./build-s390x/test_p521_schnorr

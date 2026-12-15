@@ -1696,7 +1696,9 @@ p521_status_t p521_point_set_generator(p521_ctx_t *ctx, p521_point_t *p) {
 
 int p521_point_is_infinity(p521_ctx_t *ctx, const p521_point_t *p) {
     if (!ctx || !p) return 1;
-    return (int)(fe521_is_zero_mask(&p->pt.Z) & 1ULL);
+    int is_inf = (int)(fe521_is_zero_mask(&p->pt.Z) & 1ULL);
+    P521_DECLASSIFY(&is_inf, sizeof(is_inf));
+    return is_inf;
 }
 
 p521_status_t p521_point_copy(p521_point_t *dst, const p521_point_t *src) {
@@ -1823,7 +1825,9 @@ p521_status_t p521_point_check_xonly(p521_ctx_t *ctx,
 p521_status_t p521_point_to_compressed(p521_ctx_t *ctx, uint8_t out[P521_PUBKEY_SIZE],
                                        const p521_point_t *p) {
     if (!ctx || !out || !p) return P521_ERR_INVALID_ARG;
-    if (fe521_is_zero_mask(&p->pt.Z)) return P521_ERR_INVALID_POINT;
+    uint64_t is_inf = fe521_is_zero_mask(&p->pt.Z);
+    P521_DECLASSIFY(&is_inf, sizeof(is_inf));
+    if (is_inf) return P521_ERR_INVALID_POINT;
 
     fe521_t zi, x, y;
     fe521_inv_ct(&zi, &p->pt.Z);
@@ -1833,6 +1837,7 @@ p521_status_t p521_point_to_compressed(p521_ctx_t *ctx, uint8_t out[P521_PUBKEY_
 
     out[0] = (uint8_t)(0x02U | (uint8_t)(y.d[0] & 1ULL));
     fe521_to_bytes(out + 1, &x);
+    P521_DECLASSIFY(out, P521_PUBKEY_SIZE);
 
     p521_backend_memzero(&zi, sizeof(zi));
     p521_backend_memzero(&x, sizeof(x));
@@ -1856,6 +1861,7 @@ p521_status_t p521_points_to_compressed_batch(p521_ctx_t *ctx,
         if (!outs[i] || !pts[i]) return P521_ERR_INVALID_ARG;
         any_inf |= fe521_is_zero_mask(&pts[i]->pt.Z);
     }
+    P521_DECLASSIFY(&any_inf, sizeof(any_inf));
     if (any_inf != 0ULL) return P521_ERR_INVALID_POINT;
 
     fe521_t pref_stack[16];
@@ -1883,6 +1889,7 @@ p521_status_t p521_points_to_compressed_batch(p521_ctx_t *ctx,
         fe521_freeze(&y);
         outs[i][0] = (uint8_t)(0x02U | (uint8_t)(y.d[0] & 1ULL));
         fe521_to_bytes(outs[i] + 1, &x);
+        P521_DECLASSIFY(outs[i], P521_PUBKEY_SIZE);
     }
 
     p521_backend_memzero(&prod, sizeof(prod));
@@ -1922,12 +1929,15 @@ p521_status_t p521_point_to_xonly(p521_ctx_t *ctx, uint8_t x_out[P521_XONLY_PUBK
 
 int p521_point_has_odd_y(p521_ctx_t *ctx, const p521_point_t *p) {
     if (!ctx || !p) return -1;
-    if (fe521_is_zero_mask(&p->pt.Z)) return -1;
+    uint64_t is_inf = fe521_is_zero_mask(&p->pt.Z);
+    P521_DECLASSIFY(&is_inf, sizeof(is_inf));
+    if (is_inf) return -1;
     fe521_t zi, y;
     fe521_inv_ct(&zi, &p->pt.Z);
     fe521_mul(&y, &p->pt.Y, &zi);
     fe521_freeze(&y);
     int odd = (int)(y.d[0] & 1ULL);
+    P521_DECLASSIFY(&odd, sizeof(odd));
     p521_backend_memzero(&zi, sizeof(zi));
     p521_backend_memzero(&y, sizeof(y));
     return odd;

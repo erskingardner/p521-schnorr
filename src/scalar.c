@@ -294,6 +294,8 @@ p521_status_t p521_scalar_from_bytes(p521_ctx_t *ctx, p521_scalar_t *out,
     }
     p521_backend_memzero(tmp, sizeof(tmp));
 
+    /* Only the 1-bit canonical-range validity result is public; out->d stays secret. */
+    P521_DECLASSIFY(&borrow, sizeof(borrow));
     return (borrow == 1ULL) ? P521_OK : P521_ERR_INVALID_SCALAR;
 }
 
@@ -379,7 +381,9 @@ int p521_scalar_is_zero(const p521_scalar_t *s) {
     for (size_t i = 0; i < 9; ++i) {
         acc |= s->d[i];
     }
-    return ct_nonzero_mask(acc) == 0ULL;
+    int is_zero = (ct_nonzero_mask(acc) == 0ULL);
+    P521_DECLASSIFY(&is_zero, sizeof(is_zero));
+    return is_zero;
 }
 
 int p521_scalar_is_one(const p521_scalar_t *s) {
@@ -388,7 +392,9 @@ int p521_scalar_is_one(const p521_scalar_t *s) {
     for (size_t i = 1; i < 9; ++i) {
         acc |= s->d[i];
     }
-    return ct_nonzero_mask(acc) == 0ULL;
+    int is_zero = (ct_nonzero_mask(acc) == 0ULL);
+    P521_DECLASSIFY(&is_zero, sizeof(is_zero));
+    return is_zero;
 }
 
 p521_status_t p521_scalar_copy(p521_scalar_t *dst, const p521_scalar_t *src) {

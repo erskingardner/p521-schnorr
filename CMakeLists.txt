@@ -17,6 +17,7 @@ set(CMAKE_C_EXTENSIONS OFF)
 option(P521_BUILD_TESTS "Build unit and protocol tests" ON)
 option(P521_ENABLE_SANITIZERS "Enable ASan and UBSan on test builds" OFF)
 option(P521_BUILD_FUZZERS "Build libFuzzer targets (requires Clang)" OFF)
+option(P521_BUILD_CTIME_TEST "Build Valgrind constant-time test (requires valgrind/memcheck.h)" OFF)
 
 # Zero external dependencies on POSIX; link Windows CNG (bcrypt) only on Win32.
 add_library(p521_platform_dep INTERFACE)
@@ -142,5 +143,21 @@ if(P521_BUILD_FUZZERS)
     if(P521_ENABLE_SANITIZERS)
         target_compile_options(fuzz_p521_verify PRIVATE -fsanitize=address,undefined)
         target_link_options(fuzz_p521_verify PRIVATE -fsanitize=address,undefined)
+    endif()
+endif()
+
+if(P521_BUILD_CTIME_TEST)
+    add_executable(valgrind_ctime_p521 tests/valgrind_ctime.c ${P521_SOURCES})
+    target_include_directories(valgrind_ctime_p521 PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_compile_definitions(valgrind_ctime_p521 PRIVATE P521_VALGRIND_CTIME=1)
+    target_link_libraries(valgrind_ctime_p521 PRIVATE p521_platform_dep)
+    if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+        target_compile_options(valgrind_ctime_p521 PRIVATE
+            ${P521_WARN_AND_HARDEN_FLAGS}
+            -Wno-unused-parameter
+        )
     endif()
 endif()

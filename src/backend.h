@@ -4,6 +4,17 @@
 #include "p521_schnorr.h"
 
 /*
+ * Optional Valgrind constant-time declassification hook (NEVER enabled in
+ * production libp521_schnorr.a; only compiled into valgrind_ctime_p521).
+ */
+#if defined(P521_VALGRIND_CTIME)
+#include <valgrind/memcheck.h>
+#define P521_DECLASSIFY(ptr, len) ((void)VALGRIND_MAKE_MEM_DEFINED((ptr), (len)))
+#else
+#define P521_DECLASSIFY(ptr, len) ((void)0)
+#endif
+
+/*
  * Thin, swappable internal crypto backend interface.
  *
  * All protocol modules (schnorr.c, tweak.c, musig2.c, frost.c, bip32.c)
