@@ -283,3 +283,169 @@ p521_status_t p521_bip32_derive_path(p521_ctx_t *ctx,
     p521_backend_memzero(&cur, sizeof(cur));
     return P521_OK;
 }
+
+static void write_be32(uint8_t out[4], uint32_t v) {
+    out[0] = (uint8_t)((v >> 24) & 0xFFU);
+    out[1] = (uint8_t)((v >> 16) & 0xFFU);
+    out[2] = (uint8_t)((v >> 8) & 0xFFU);
+    out[3] = (uint8_t)(v & 0xFFU);
+}
+
+static uint32_t read_be32(const uint8_t in[4]) {
+    return ((uint32_t)in[0] << 24) |
+           ((uint32_t)in[1] << 16) |
+           ((uint32_t)in[2] << 8) |
+           (uint32_t)in[3];
+}
+
+static int bip32_depth0_valid(uint8_t depth, const uint8_t fp[4], uint32_t child_index) {
+    if (depth != 0U) return 1;
+    return child_index == 0U && fp[0] == 0U && fp[1] == 0U && fp[2] == 0U && fp[3] == 0U;
+}
+
+p521_status_t p521_bip32_derive_xpub_path(p521_ctx_t *ctx,
+                                          p521_bip32_xpub_t *out,
+                                          const p521_bip32_xpub_t *parent,
+                                          const char *path) {
+    if (!ctx || !out || !parent || !path) return P521_ERR_INVALID_ARG;
+    p521_status_t st = p521_pubkey_verify(ctx, parent->pubkey);
+    if (st != P521_OK) return st;
+
+    p521_bip32_xpub_t cur = *parent;
+    const char *p = path;
+
+    if (*p == '\0') {
+        *out = cur;
+        return P521_OK;
+    }
+
+    int expect_slash = 0;
+    if (*p == 'm' || *p == 'M') {
+        if (parent->depth != 0U) return P521_ERR_INVALID_PATH;
+        ++p;
+        if (*p == '\0') {
+            *out = cur;
+            return P521_OK;
+        }
+        expect_slash = 1;
+    }
+
+    while (*p != '\0') {
+        if (expect_slash) {
+            if (*p != '/') return P521_ERR_INVALID_PATH;
+            ++p;
+        }
+        expect_slash = 1;
+
+        if (!isdigit((unsigned char)*p)) return P521_ERR_INVALID_PATH;
+
+        uint64_t val = 0;
+        while (isdigit((unsigned char)*p)) {
+            val = val * 10U + (uint64_t)(*p - '0');
+            if (val >= P521_BIP32_HARDENED_BIT) return P521_ERR_INVALID_PATH;
+            ++p;
+        }
+
+        if (*p != '\0' && *p != '/') {
+            /* Reject hardened markers ('/', 'h', 'H', '\'') and any garbage */
+            return P521_ERR_INVALID_PATH;
+        }
+
+        p521_bip32_xpub_t next;
+        st = p521_bip32_derive_xpub(ctx, &next, &cur, (uint32_t)val);
+        if (st != P521_OK) return st;
+        cur = next;
+    }
+
+    *out = cur;
+    return P521_OK;
+}
+
+p521_status_t p521_bip32_xprv_serialize(p521_ctx_t *ctx,
+                                        uint8_t out[P521_BIP32_EXTKEY_SIZE],
+                                        const p521_bip32_xprv_t *xprv) {
+    if (!ctx || !out || !xprv) return P521_ERR_INVALID_ARG;
+    if (!bip32_depth0_valid(xprv->depth, xprv->parent_fingerprint, xprv->child_index)) {
+        return P521_ERR_INVALID_KEY;
+    }
+    p521_status_t st = p521_seckey_verify(ctx, xprv->seckey);
+    if (st != P521_OK) return st;
+
+    out[0] = xprv->depth;
+    memcpy(out + 1, xprv->parent_fingerprint, 4);
+    write_be32(out + 5, xprv->child_index);
+    memcpy(out + 9, xprv->chain_code, P521_BIP32_CHAINCODE_SIZE);
+    out[73] = 0x00U;
+    memcpy(out + 74, xprv->seckey, P521_SCALAR_SIZE);
+    return P521_OK;
+}
+
+p521_status_t p521_bip32_xprv_deserialize(p521_ctx_t *ctx,
+                                          p521_bip32_xprv_t *out,
+                                          const uint8_t in[P521_BIP32_EXTKEY_SIZE]) {
+    if (!ctx || !out || !in) return P521_ERR_INVALID_ARG;
+
+    uint8_t depth = in[0];
+    uint32_t child_index = read_be32(in + 5);
+    if (!bip32_depth0_valid(depth, in + 1, child_index)) {
+        return P521_ERR_INVALID_KEY;
+    }
+    if (in[73] != 0x00U) {
+        return P521_ERR_INVALID_KEY;
+    }
+    p521_status_t st = p521_seckey_verify(ctx, in + 74);
+    if (st != P521_OK) return st;
+
+    p521_bip32_xprv_t tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.depth = depth;
+    memcpy(tmp.parent_fingerprint, in + 1, 4);
+    tmp.child_index = child_index;
+    memcpy(tmp.chain_code, in + 9, P521_BIP32_CHAINCODE_SIZE);
+    memcpy(tmp.seckey, in + 74, P521_SCALAR_SIZE);
+    *out = tmp;
+    p521_backend_memzero(&tmp, sizeof(tmp));
+    return P521_OK;
+}
+
+p521_status_t p521_bip32_xpub_serialize(p521_ctx_t *ctx,
+                                        uint8_t out[P521_BIP32_EXTKEY_SIZE],
+                                        const p521_bip32_xpub_t *xpub) {
+    if (!ctx || !out || !xpub) return P521_ERR_INVALID_ARG;
+    if (!bip32_depth0_valid(xpub->depth, xpub->parent_fingerprint, xpub->child_index)) {
+        return P521_ERR_INVALID_KEY;
+    }
+    p521_status_t st = p521_pubkey_verify(ctx, xpub->pubkey);
+    if (st != P521_OK) return st;
+
+    out[0] = xpub->depth;
+    memcpy(out + 1, xpub->parent_fingerprint, 4);
+    write_be32(out + 5, xpub->child_index);
+    memcpy(out + 9, xpub->chain_code, P521_BIP32_CHAINCODE_SIZE);
+    memcpy(out + 73, xpub->pubkey, P521_PUBKEY_SIZE);
+    return P521_OK;
+}
+
+p521_status_t p521_bip32_xpub_deserialize(p521_ctx_t *ctx,
+                                          p521_bip32_xpub_t *out,
+                                          const uint8_t in[P521_BIP32_EXTKEY_SIZE]) {
+    if (!ctx || !out || !in) return P521_ERR_INVALID_ARG;
+
+    uint8_t depth = in[0];
+    uint32_t child_index = read_be32(in + 5);
+    if (!bip32_depth0_valid(depth, in + 1, child_index)) {
+        return P521_ERR_INVALID_KEY;
+    }
+    p521_status_t st = p521_pubkey_verify(ctx, in + 73);
+    if (st != P521_OK) return st;
+
+    p521_bip32_xpub_t tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.depth = depth;
+    memcpy(tmp.parent_fingerprint, in + 1, 4);
+    tmp.child_index = child_index;
+    memcpy(tmp.chain_code, in + 9, P521_BIP32_CHAINCODE_SIZE);
+    memcpy(tmp.pubkey, in + 73, P521_PUBKEY_SIZE);
+    *out = tmp;
+    return P521_OK;
+}

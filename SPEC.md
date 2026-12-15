@@ -128,6 +128,7 @@ The profile identifier is the unsigned big-endian value `00 00 00 03` in the p52
   5. Let $(d_i', e_i') = (-d_i, -e_i) \bmod n$ if $y(R)$ is odd else $(d_i, e_i)$, $s_i' = -s_i \bmod n$ if $y(Y)$ is odd else $s_i$, and $\lambda_i = \prod_{j \ne i} \frac{j}{j - i} \bmod n$.
   6. Signature share: $z_i = (d_i' + \rho_i e_i' + \lambda_i s_i' c) \bmod n$; aggregate signature: `xbytes(R) || bytes(sum(z_i) mod n)`.
   7. The checked signer verifies its share against its public share. The coordinator always checks the final signature equation. Supplying public shares also enables a randomized batch check of the shares. Use `p521_frost_verify_share` for individual results.
+8. **Key & public share tweaking (plain & x-only):** Given a scalar $t \in [0, n - 1]$, if `is_xonly` is set and $y(Y)$ is odd, negate $Y \leftarrow -Y$, $s_i \leftarrow -s_i \bmod n$, and $Y_i \leftarrow -Y_i$. Then update $Y' = Y + t \cdot G$, $s_i' = (s_i + t) \bmod n$, and $Y_i' = Y_i + t \cdot G$ (failing if $s_i' = 0$ or $Y' = \mathcal{O}$ or $Y_i' = \mathcal{O}$). Since $\sum_{i \in S} \lambda_i = 1 \pmod n$ for any $t$-subset $S$, the tweaked shares sign directly under the standard FROST signing protocol for $Y'$.
 
 ## 7. BIP32 HD Derivation
 
@@ -140,3 +141,5 @@ The profile identifier is the unsigned big-endian value `00 00 00 03` in the p52
   - `child_sk = (parent_sk + tweak) mod n` (fail if `0`).
   - `child_cc = tagged_sha512("P521Schnorr/BIP32/child", 0x02 || data)` (64 bytes).
 - Parent fingerprint: first 4 bytes of `tagged_sha512("P521Schnorr/BIP32/fingerprint", parent_pk[67])`.
+- Watch-only `xpub` path derivation (`p521_bip32_derive_xpub_path`): accepts non-hardened relative paths (e.g. `"0/42"`, `""`) from any `xpub`, or root paths (`"M/0/42"` / `"m/0/42"`) when `depth == 0`.
+- Canonical extended key serialization (`P521_BIP32_EXTKEY_SIZE = 140` bytes): `depth[1] || parent_fingerprint[4] || be32(child_index)[4] || chain_code[64] || key[67]`, where `key[67]` is `0x00 || seckey[66]` for `xprv` and `pubkey[67]` for `xpub`. At `depth == 0`, `parent_fingerprint` and `child_index` must be zero.

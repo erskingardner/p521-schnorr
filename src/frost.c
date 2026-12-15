@@ -1750,3 +1750,187 @@ cleanup:
     p521_scalar_clear(&g_sum);
     return st;
 }
+
+/* ============================================================================
+ * FROST Key & Public Share Tweaking (Plain & BIP340 X-Only)
+ * ============================================================================ */
+
+p521_status_t p521_frost_key_share_tweak_add(p521_ctx_t *ctx,
+                                             p521_frost_key_share_t *out,
+                                             const p521_frost_key_share_t *key_share,
+                                             const uint8_t tweak[P521_SCALAR_SIZE],
+                                             int is_xonly) {
+    if (!ctx || !out || !key_share || !tweak) return P521_ERR_INVALID_ARG;
+    if (key_share->id == 0U || key_share->threshold == 0U ||
+        key_share->threshold > key_share->max_signers ||
+        key_share->max_signers > P521_FROST_MAX_PARTICIPANTS) {
+        return P521_ERR_INVALID_ARG;
+    }
+
+    p521_scalar_t s_i, t, s_out;
+    memset(&s_i, 0, sizeof(s_i));
+    memset(&t, 0, sizeof(t));
+    memset(&s_out, 0, sizeof(s_out));
+
+    p521_frost_key_share_t tmp;
+    memset(&tmp, 0, sizeof(tmp));
+
+    p521_point_t *Y = p521_point_new(ctx);
+    p521_point_t *Yi = p521_point_new(ctx);
+    p521_point_t *T = p521_point_new(ctx);
+    p521_point_t *Y_out = p521_point_new(ctx);
+    p521_point_t *Yi_out = p521_point_new(ctx);
+    p521_status_t st = P521_ERR_ALLOC;
+
+    if (!Y || !Yi || !T || !Y_out || !Yi_out) goto cleanup;
+
+    st = p521_scalar_from_bytes(ctx, &s_i, key_share->secret_share);
+    if (st != P521_OK || p521_scalar_is_zero(&s_i)) {
+        st = P521_ERR_INVALID_KEY;
+        goto cleanup;
+    }
+    st = p521_scalar_from_bytes(ctx, &t, tweak);
+    if (st != P521_OK) {
+        st = P521_ERR_INVALID_SCALAR;
+        goto cleanup;
+    }
+
+    st = p521_point_from_compressed(ctx, Y, key_share->group_pubkey);
+    if (st != P521_OK) goto cleanup;
+    st = p521_point_from_compressed(ctx, Yi, key_share->public_share);
+    if (st != P521_OK) goto cleanup;
+
+    if (is_xonly && key_share->group_pubkey[0] == 0x03U) {
+        if ((st = p521_scalar_neg(ctx, &s_i, &s_i)) != P521_OK ||
+            (st = p521_point_neg(ctx, Y, Y)) != P521_OK ||
+            (st = p521_point_neg(ctx, Yi, Yi)) != P521_OK) {
+            goto cleanup;
+        }
+    }
+
+    st = p521_scalar_add(ctx, &s_out, &s_i, &t);
+    if (st != P521_OK) goto cleanup;
+    if (p521_scalar_is_zero(&s_out)) {
+        st = P521_ERR_INVALID_KEY;
+        goto cleanup;
+    }
+
+    if ((st = p521_point_mul_gen(ctx, T, &t)) != P521_OK ||
+        (st = p521_point_add(ctx, Y_out, Y, T)) != P521_OK ||
+        (st = p521_point_add(ctx, Yi_out, Yi, T)) != P521_OK) {
+        goto cleanup;
+    }
+    if (p521_point_is_infinity(ctx, Y_out) || p521_point_is_infinity(ctx, Yi_out)) {
+        st = P521_ERR_INVALID_POINT;
+        goto cleanup;
+    }
+
+    tmp.id = key_share->id;
+    tmp.threshold = key_share->threshold;
+    tmp.max_signers = key_share->max_signers;
+    st = p521_scalar_to_bytes(ctx, tmp.secret_share, &s_out);
+    if (st != P521_OK) goto cleanup;
+
+    {
+        uint8_t *pk_outs[2] = { tmp.group_pubkey, tmp.public_share };
+        p521_point_t *pk_pts[2] = { Y_out, Yi_out };
+        st = p521_points_to_compressed_batch(ctx, pk_outs, pk_pts, 2U);
+        if (st != P521_OK) goto cleanup;
+    }
+
+    *out = tmp;
+    st = P521_OK;
+
+cleanup:
+    p521_backend_memzero(&tmp, sizeof(tmp));
+    p521_scalar_clear(&s_i);
+    p521_scalar_clear(&t);
+    p521_scalar_clear(&s_out);
+    p521_point_free(Y);
+    p521_point_free(Yi);
+    p521_point_free(T);
+    p521_point_free(Y_out);
+    p521_point_free(Yi_out);
+    return st;
+}
+
+p521_status_t p521_frost_pub_share_tweak_add(p521_ctx_t *ctx,
+                                             p521_frost_pub_share_t *pub_share_out,
+                                             uint8_t group_pubkey_out[P521_PUBKEY_SIZE],
+                                             const p521_frost_pub_share_t *pub_share,
+                                             const uint8_t group_pubkey[P521_PUBKEY_SIZE],
+                                             const uint8_t tweak[P521_SCALAR_SIZE],
+                                             int is_xonly) {
+    if (!ctx || !pub_share_out || !pub_share || !group_pubkey || !tweak) {
+        return P521_ERR_INVALID_ARG;
+    }
+    if (pub_share->id == 0U) return P521_ERR_INVALID_ARG;
+
+    p521_scalar_t t;
+    memset(&t, 0, sizeof(t));
+
+    p521_frost_pub_share_t tmp_pub;
+    uint8_t tmp_group[P521_PUBKEY_SIZE];
+    memset(&tmp_pub, 0, sizeof(tmp_pub));
+    memset(tmp_group, 0, sizeof(tmp_group));
+
+    p521_point_t *Y = p521_point_new(ctx);
+    p521_point_t *Yi = p521_point_new(ctx);
+    p521_point_t *T = p521_point_new(ctx);
+    p521_point_t *Y_out = p521_point_new(ctx);
+    p521_point_t *Yi_out = p521_point_new(ctx);
+    p521_status_t st = P521_ERR_ALLOC;
+
+    if (!Y || !Yi || !T || !Y_out || !Yi_out) goto cleanup;
+
+    st = p521_scalar_from_bytes(ctx, &t, tweak);
+    if (st != P521_OK) {
+        st = P521_ERR_INVALID_SCALAR;
+        goto cleanup;
+    }
+    st = p521_point_from_compressed(ctx, Y, group_pubkey);
+    if (st != P521_OK) goto cleanup;
+    st = p521_point_from_compressed(ctx, Yi, pub_share->public_share);
+    if (st != P521_OK) goto cleanup;
+
+    if (is_xonly && group_pubkey[0] == 0x03U) {
+        if ((st = p521_point_neg(ctx, Y, Y)) != P521_OK ||
+            (st = p521_point_neg(ctx, Yi, Yi)) != P521_OK) {
+            goto cleanup;
+        }
+    }
+
+    if ((st = p521_point_mul_gen(ctx, T, &t)) != P521_OK ||
+        (st = p521_point_add(ctx, Y_out, Y, T)) != P521_OK ||
+        (st = p521_point_add(ctx, Yi_out, Yi, T)) != P521_OK) {
+        goto cleanup;
+    }
+    if (p521_point_is_infinity(ctx, Y_out) || p521_point_is_infinity(ctx, Yi_out)) {
+        st = P521_ERR_INVALID_POINT;
+        goto cleanup;
+    }
+
+    tmp_pub.id = pub_share->id;
+    if (group_pubkey_out) {
+        uint8_t *pk_outs[2] = { tmp_group, tmp_pub.public_share };
+        p521_point_t *pk_pts[2] = { Y_out, Yi_out };
+        st = p521_points_to_compressed_batch(ctx, pk_outs, pk_pts, 2U);
+        if (st != P521_OK) goto cleanup;
+        memcpy(group_pubkey_out, tmp_group, P521_PUBKEY_SIZE);
+    } else {
+        st = p521_point_to_compressed(ctx, tmp_pub.public_share, Yi_out);
+        if (st != P521_OK) goto cleanup;
+    }
+
+    *pub_share_out = tmp_pub;
+    st = P521_OK;
+
+cleanup:
+    p521_scalar_clear(&t);
+    p521_point_free(Y);
+    p521_point_free(Yi);
+    p521_point_free(T);
+    p521_point_free(Y_out);
+    p521_point_free(Yi_out);
+    return st;
+}

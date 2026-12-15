@@ -59,11 +59,18 @@
 #define p521_frost_sign_share_and_verify          P521_API(frost_sign_share_and_verify)
 #define p521_frost_verify_share                   P521_API(frost_verify_share)
 #define p521_frost_aggregate                      P521_API(frost_aggregate)
+#define p521_frost_key_share_tweak_add            P521_API(frost_key_share_tweak_add)
+#define p521_frost_pub_share_tweak_add            P521_API(frost_pub_share_tweak_add)
 #define p521_bip32_master_from_seed               P521_API(bip32_master_from_seed)
 #define p521_bip32_xpub_from_xprv                 P521_API(bip32_xpub_from_xprv)
 #define p521_bip32_derive_xprv                    P521_API(bip32_derive_xprv)
 #define p521_bip32_derive_xpub                    P521_API(bip32_derive_xpub)
 #define p521_bip32_derive_path                    P521_API(bip32_derive_path)
+#define p521_bip32_derive_xpub_path               P521_API(bip32_derive_xpub_path)
+#define p521_bip32_xprv_serialize                 P521_API(bip32_xprv_serialize)
+#define p521_bip32_xprv_deserialize               P521_API(bip32_xprv_deserialize)
+#define p521_bip32_xpub_serialize                 P521_API(bip32_xpub_serialize)
+#define p521_bip32_xpub_deserialize               P521_API(bip32_xpub_deserialize)
 
 #ifdef __cplusplus
 extern "C" {
@@ -85,6 +92,7 @@ extern "C" {
 #define P521_MUSIG_PARTIAL_SIZE   66  /* partial signature scalar */
 
 #define P521_BIP32_CHAINCODE_SIZE 64  /* 512-bit chain code */
+#define P521_BIP32_EXTKEY_SIZE    140 /* depth(1) || fp(4) || idx(4) || cc(64) || key(67) */
 #define P521_BIP32_HARDENED_BIT   0x80000000U
 
 #define P521_FROST_MAX_PARTICIPANTS 65535U /* Upper bound on FROST group size */
@@ -627,6 +635,30 @@ p521_status_t p521_frost_aggregate(p521_ctx_t *ctx,
                                    const p521_frost_pub_share_t *pub_shares,
                                    const uint8_t *msg, size_t msg_len);
 
+/**
+ * Apply a plain (is_xonly == 0) or BIP340 x-only (is_xonly != 0) additive tweak
+ * to a FROST participant's key share (group_pubkey, secret_share, public_share).
+ * Safe when `out == key_share`.
+ */
+p521_status_t p521_frost_key_share_tweak_add(p521_ctx_t *ctx,
+                                             p521_frost_key_share_t *out,
+                                             const p521_frost_key_share_t *key_share,
+                                             const uint8_t tweak[P521_SCALAR_SIZE],
+                                             int is_xonly);
+
+/**
+ * Apply a plain (is_xonly == 0) or BIP340 x-only (is_xonly != 0) additive tweak
+ * to a FROST participant's public share and (optionally) the group public key.
+ * `group_pubkey_out` may be NULL. Safe when outputs alias inputs.
+ */
+p521_status_t p521_frost_pub_share_tweak_add(p521_ctx_t *ctx,
+                                             p521_frost_pub_share_t *pub_share_out,
+                                             uint8_t group_pubkey_out[P521_PUBKEY_SIZE],
+                                             const p521_frost_pub_share_t *pub_share,
+                                             const uint8_t group_pubkey[P521_PUBKEY_SIZE],
+                                             const uint8_t tweak[P521_SCALAR_SIZE],
+                                             int is_xonly);
+
 /* ============================================================================
  * BIP32-Style HD Key Derivation for P-521
  * ============================================================================ */
@@ -674,6 +706,37 @@ p521_status_t p521_bip32_derive_path(p521_ctx_t *ctx,
                                      p521_bip32_xprv_t *out,
                                      const p521_bip32_xprv_t *master,
                                      const char *path);
+
+/**
+ * Derive an extended public key along a non-hardened watch-only path.
+ * Accepts either a relative path such as "0/42" (or "" for 0 hops) from any
+ * parent xpub, or a root path such as "M/0/42" / "m/0/42" when parent->depth == 0.
+ * Hardened steps are rejected with P521_ERR_INVALID_PATH. Safe when `out == parent`.
+ */
+p521_status_t p521_bip32_derive_xpub_path(p521_ctx_t *ctx,
+                                          p521_bip32_xpub_t *out,
+                                          const p521_bip32_xpub_t *parent,
+                                          const char *path);
+
+/** Serialize an extended private key into 140 canonical bytes. */
+p521_status_t p521_bip32_xprv_serialize(p521_ctx_t *ctx,
+                                        uint8_t out[P521_BIP32_EXTKEY_SIZE],
+                                        const p521_bip32_xprv_t *xprv);
+
+/** Deserialize and validate an extended private key from 140 canonical bytes. */
+p521_status_t p521_bip32_xprv_deserialize(p521_ctx_t *ctx,
+                                          p521_bip32_xprv_t *out,
+                                          const uint8_t in[P521_BIP32_EXTKEY_SIZE]);
+
+/** Serialize an extended public key into 140 canonical bytes. */
+p521_status_t p521_bip32_xpub_serialize(p521_ctx_t *ctx,
+                                        uint8_t out[P521_BIP32_EXTKEY_SIZE],
+                                        const p521_bip32_xpub_t *xpub);
+
+/** Deserialize and validate an extended public key from 140 canonical bytes. */
+p521_status_t p521_bip32_xpub_deserialize(p521_ctx_t *ctx,
+                                          p521_bip32_xpub_t *out,
+                                          const uint8_t in[P521_BIP32_EXTKEY_SIZE]);
 
 #ifdef __cplusplus
 }

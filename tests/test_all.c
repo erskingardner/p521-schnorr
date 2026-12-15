@@ -2252,6 +2252,78 @@ static void test_frost(p521_ctx_t *ctx) {
     /* Out-of-range max_signers (including UINT32_MAX) must reject without overflow */
     CHECK(p521_frost_keygen_dealer(ctx, 2, UINT32_MAX, NULL, shares, NULL) == P521_ERR_INVALID_ARG);
 
+    /* FROST plain & x-only key/pub share tweaking (chained, odd-y x-only, aliasing, signing) */
+    {
+        uint8_t tweak1[P521_SCALAR_SIZE] = {0};
+        uint8_t tweak2[P521_SCALAR_SIZE] = {0};
+        tweak1[P521_SCALAR_SIZE - 1] = 0x11;
+        tweak2[P521_SCALAR_SIZE - 1] = 0x22;
+
+        p521_frost_key_share_t tw_ks[DKG_N];
+        p521_frost_pub_share_t tw_ps[DKG_N];
+        uint8_t tw_group[P521_PUBKEY_SIZE];
+        uint8_t expected_group[P521_PUBKEY_SIZE];
+
+        /* Step 1: plain tweak */
+        CHECK(p521_pubkey_tweak_add(ctx, expected_group, dkg_shares[0].group_pubkey, tweak1) == P521_OK);
+        for (uint32_t i = 0; i < DKG_N; ++i) {
+            CHECK(p521_frost_key_share_tweak_add(ctx, &tw_ks[i], &dkg_shares[i], tweak1, 0) == P521_OK);
+            CHECK(p521_frost_pub_share_tweak_add(ctx, &tw_ps[i], i == 0 ? tw_group : NULL,
+                                                 &dkg_pubs[i], dkg_shares[0].group_pubkey, tweak1, 0) == P521_OK);
+            CHECK(memcmp(tw_ks[i].group_pubkey, expected_group, P521_PUBKEY_SIZE) == 0);
+            CHECK(memcmp(tw_ks[i].public_share, tw_ps[i].public_share, P521_PUBKEY_SIZE) == 0);
+            CHECK(tw_ks[i].id == dkg_shares[i].id && tw_ps[i].id == dkg_pubs[i].id);
+        }
+        CHECK(memcmp(tw_group, expected_group, P521_PUBKEY_SIZE) == 0);
+        const size_t tw_sub1[2] = { 0, 2 };
+        test_frost_sign_subset(ctx, tw_ks, tw_ps, tw_sub1, DKG_T, "FROST plain tweaked");
+
+        /* Step 2: ensure we exercise odd-y x-only tweak negation by incrementing tweak if needed */
+        uint8_t odd_step[P521_SCALAR_SIZE] = {0};
+        odd_step[P521_SCALAR_SIZE - 1] = 1;
+        while (tw_ks[0].group_pubkey[0] == 0x02U) {
+            for (uint32_t i = 0; i < DKG_N; ++i) {
+                /* Exercise in-place aliasing */
+                CHECK(p521_frost_key_share_tweak_add(ctx, &tw_ks[i], &tw_ks[i], odd_step, 0) == P521_OK);
+                CHECK(p521_frost_pub_share_tweak_add(ctx, &tw_ps[i], i == DKG_N - 1 ? tw_group : NULL,
+                                                     &tw_ps[i], tw_group, odd_step, 0) == P521_OK);
+            }
+        }
+        CHECK(tw_ks[0].group_pubkey[0] == 0x03U);
+
+        /* Step 3: x-only tweak on odd-y group key (verifies negation + addition) */
+        uint8_t expected_xonly[P521_XONLY_PUBKEY_SIZE];
+        int expected_parity = 0;
+        CHECK(p521_xonly_pubkey_tweak_add(ctx, expected_xonly, &expected_parity,
+                                          tw_group + 1, tweak2) == P521_OK);
+        uint8_t prev_group[P521_PUBKEY_SIZE];
+        memcpy(prev_group, tw_group, P521_PUBKEY_SIZE);
+        for (uint32_t i = 0; i < DKG_N; ++i) {
+            CHECK(p521_frost_key_share_tweak_add(ctx, &tw_ks[i], &tw_ks[i], tweak2, 1) == P521_OK);
+            CHECK(p521_frost_pub_share_tweak_add(ctx, &tw_ps[i], i == 0 ? tw_group : NULL,
+                                                 &tw_ps[i], prev_group, tweak2, 1) == P521_OK);
+            CHECK(memcmp(tw_ks[i].group_pubkey + 1, expected_xonly, P521_XONLY_PUBKEY_SIZE) == 0);
+            CHECK((tw_ks[i].group_pubkey[0] == 0x03U ? 1 : 0) == expected_parity);
+            CHECK(memcmp(tw_ks[i].public_share, tw_ps[i].public_share, P521_PUBKEY_SIZE) == 0);
+        }
+        CHECK(memcmp(tw_group, tw_ks[0].group_pubkey, P521_PUBKEY_SIZE) == 0);
+        const size_t tw_sub2[2] = { 2, 1 }; /* ascending DKG identifiers */
+        test_frost_sign_subset(ctx, tw_ks, tw_ps, tw_sub2, DKG_T, "FROST x-only tweaked");
+
+        /* Error cases: invalid scalar, NULL args, invalid id */
+        uint8_t bad_scalar[P521_SCALAR_SIZE];
+        memset(bad_scalar, 0xFF, sizeof(bad_scalar));
+        CHECK(p521_frost_key_share_tweak_add(ctx, &tw_ks[0], &dkg_shares[0], bad_scalar, 0) == P521_ERR_INVALID_SCALAR);
+        CHECK(p521_frost_pub_share_tweak_add(ctx, &tw_ps[0], tw_group, &dkg_pubs[0], dkg_shares[0].group_pubkey, bad_scalar, 0) == P521_ERR_INVALID_SCALAR);
+        CHECK(p521_frost_key_share_tweak_add(ctx, NULL, &dkg_shares[0], tweak1, 0) == P521_ERR_INVALID_ARG);
+        CHECK(p521_frost_pub_share_tweak_add(ctx, NULL, tw_group, &dkg_pubs[0], dkg_shares[0].group_pubkey, tweak1, 0) == P521_ERR_INVALID_ARG);
+        p521_frost_pub_share_t bad_ps = dkg_pubs[0];
+        bad_ps.id = 0;
+        CHECK(p521_frost_pub_share_tweak_add(ctx, &tw_ps[0], NULL, &bad_ps, dkg_shares[0].group_pubkey, tweak1, 0) == P521_ERR_INVALID_ARG);
+
+        for (uint32_t i = 0; i < DKG_N; ++i) p521_memzero(&tw_ks[i], sizeof(tw_ks[i]));
+    }
+
     for (uint32_t i = 0; i < DKG_N; ++i) {
         p521_frost_dkg_secret_free(&dkg_sec[i]);
         p521_frost_dkg_r1_pkg_free(&r1[i]);
@@ -2350,6 +2422,83 @@ static void test_bip32(p521_ctx_t *ctx) {
     p521_bip32_xprv_t zero_master = master;
     memset(zero_master.seckey, 0, sizeof(zero_master.seckey));
     CHECK(p521_bip32_derive_path(ctx, &child, &zero_master, "m") == P521_ERR_INVALID_KEY);
+
+    /* Watch-only xpub multi-hop path derivation */
+    {
+        p521_bip32_xpub_t master_xpub, derived_xpub, expected_child_xpub;
+        CHECK(p521_bip32_xpub_from_xprv(ctx, &master_xpub, &master) == P521_OK);
+        CHECK(p521_bip32_xpub_from_xprv(ctx, &expected_child_xpub, &child) == P521_OK);
+
+        /* Relative path "0/0" from m/44'/0'/0' matches m/44'/0'/0'/0/0 */
+        CHECK(p521_bip32_derive_path(ctx, &child, &master, "m/44'/0'/0'/0/0") == P521_OK);
+        CHECK(p521_bip32_xpub_from_xprv(ctx, &expected_child_xpub, &child) == P521_OK);
+        CHECK(p521_bip32_derive_xpub_path(ctx, &derived_xpub, &acct_xpub, "0/0") == P521_OK);
+        CHECK(derived_xpub.depth == 5 && derived_xpub.child_index == 0);
+        CHECK(memcmp(derived_xpub.pubkey, expected_child_xpub.pubkey, P521_PUBKEY_SIZE) == 0);
+        CHECK(memcmp(derived_xpub.chain_code, expected_child_xpub.chain_code, P521_BIP32_CHAINCODE_SIZE) == 0);
+        CHECK(memcmp(derived_xpub.parent_fingerprint, expected_child_xpub.parent_fingerprint, 4) == 0);
+
+        /* Root "M/0/7" from master_xpub matches m/0/7, plus in-place aliasing & 0-hop "" / "M" */
+        p521_bip32_xprv_t m07_prv;
+        p521_bip32_xpub_t m07_pub, m07_watch;
+        CHECK(p521_bip32_derive_path(ctx, &m07_prv, &master, "m/0/7") == P521_OK);
+        CHECK(p521_bip32_xpub_from_xprv(ctx, &m07_pub, &m07_prv) == P521_OK);
+        m07_watch = master_xpub;
+        CHECK(p521_bip32_derive_xpub_path(ctx, &m07_watch, &m07_watch, "M/0/7") == P521_OK);
+        CHECK(memcmp(m07_watch.pubkey, m07_pub.pubkey, P521_PUBKEY_SIZE) == 0);
+        CHECK(memcmp(m07_watch.chain_code, m07_pub.chain_code, P521_BIP32_CHAINCODE_SIZE) == 0);
+        CHECK(p521_bip32_derive_xpub_path(ctx, &derived_xpub, &acct_xpub, "") == P521_OK);
+        CHECK(memcmp(derived_xpub.pubkey, acct_xpub.pubkey, P521_PUBKEY_SIZE) == 0);
+        CHECK(p521_bip32_derive_xpub_path(ctx, &derived_xpub, &master_xpub, "M") == P521_OK);
+        CHECK(memcmp(derived_xpub.pubkey, master_xpub.pubkey, P521_PUBKEY_SIZE) == 0);
+
+        /* Reject hardened steps, root prefix on non-master, malformed paths, invalid pubkey */
+        CHECK(p521_bip32_derive_xpub_path(ctx, &derived_xpub, &acct_xpub, "0'/0") == P521_ERR_INVALID_PATH);
+        CHECK(p521_bip32_derive_xpub_path(ctx, &derived_xpub, &acct_xpub, "0h") == P521_ERR_INVALID_PATH);
+        CHECK(p521_bip32_derive_xpub_path(ctx, &derived_xpub, &acct_xpub, "M/0") == P521_ERR_INVALID_PATH);
+        CHECK(p521_bip32_derive_xpub_path(ctx, &derived_xpub, &acct_xpub, "/0") == P521_ERR_INVALID_PATH);
+        CHECK(p521_bip32_derive_xpub_path(ctx, &derived_xpub, &acct_xpub, "0/") == P521_ERR_INVALID_PATH);
+        CHECK(p521_bip32_derive_xpub_path(ctx, &derived_xpub, &master_xpub, "M/") == P521_ERR_INVALID_PATH);
+        CHECK(p521_bip32_derive_xpub_path(ctx, &derived_xpub, &acct_xpub, "2147483648") == P521_ERR_INVALID_PATH);
+        p521_bip32_xpub_t bad_xpub = acct_xpub;
+        bad_xpub.pubkey[0] = 0x04;
+        CHECK(p521_bip32_derive_xpub_path(ctx, &derived_xpub, &bad_xpub, "") == P521_ERR_INVALID_POINT);
+
+        /* Canonical 140-byte xprv / xpub serialization round-trips & validation */
+        uint8_t xprv_bytes[P521_BIP32_EXTKEY_SIZE];
+        uint8_t xpub_bytes[P521_BIP32_EXTKEY_SIZE];
+        p521_bip32_xprv_t xprv_rt;
+        p521_bip32_xpub_t xpub_rt;
+
+        CHECK(p521_bip32_xprv_serialize(ctx, xprv_bytes, &child) == P521_OK);
+        CHECK(xprv_bytes[0] == 5 && xprv_bytes[73] == 0x00U);
+        CHECK(memcmp(xprv_bytes + 1, expected_child_fp, 4) == 0);
+        CHECK(p521_bip32_xprv_deserialize(ctx, &xprv_rt, xprv_bytes) == P521_OK);
+        CHECK(xprv_rt.depth == child.depth && xprv_rt.child_index == child.child_index);
+        CHECK(memcmp(xprv_rt.seckey, child.seckey, P521_SCALAR_SIZE) == 0);
+        CHECK(memcmp(xprv_rt.chain_code, child.chain_code, P521_BIP32_CHAINCODE_SIZE) == 0);
+        CHECK(memcmp(xprv_rt.parent_fingerprint, child.parent_fingerprint, 4) == 0);
+
+        CHECK(p521_bip32_xpub_serialize(ctx, xpub_bytes, &expected_child_xpub) == P521_OK);
+        CHECK(xpub_bytes[0] == 5);
+        CHECK(p521_bip32_xpub_deserialize(ctx, &xpub_rt, xpub_bytes) == P521_OK);
+        CHECK(xpub_rt.depth == expected_child_xpub.depth && xpub_rt.child_index == expected_child_xpub.child_index);
+        CHECK(memcmp(xpub_rt.pubkey, expected_child_xpub.pubkey, P521_PUBKEY_SIZE) == 0);
+        CHECK(memcmp(xpub_rt.chain_code, expected_child_xpub.chain_code, P521_BIP32_CHAINCODE_SIZE) == 0);
+        CHECK(memcmp(xpub_rt.parent_fingerprint, expected_child_xpub.parent_fingerprint, 4) == 0);
+
+        /* Reject bad prefix byte and invalid depth-0 metadata */
+        xprv_bytes[73] = 0x01;
+        CHECK(p521_bip32_xprv_deserialize(ctx, &xprv_rt, xprv_bytes) == P521_ERR_INVALID_KEY);
+        xprv_bytes[73] = 0x00;
+        xprv_bytes[0] = 0; /* depth=0 with non-zero parent_fingerprint */
+        CHECK(p521_bip32_xprv_deserialize(ctx, &xprv_rt, xprv_bytes) == P521_ERR_INVALID_KEY);
+        xpub_bytes[0] = 0; /* depth=0 with non-zero parent_fingerprint */
+        CHECK(p521_bip32_xpub_deserialize(ctx, &xpub_rt, xpub_bytes) == P521_ERR_INVALID_KEY);
+        p521_memzero(&m07_prv, sizeof(m07_prv));
+        p521_memzero(&xprv_rt, sizeof(xprv_rt));
+        p521_memzero(xprv_bytes, sizeof(xprv_bytes));
+    }
 }
 
 #if defined(P521_RUN_PTHREAD_TEST)
